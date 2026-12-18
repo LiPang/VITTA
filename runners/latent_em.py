@@ -1,6 +1,6 @@
 """Endpoint-free two-state variational observation model.
 
-The release model contains the two-state inference path used by VITTA:
+The two-state observation model is
 
     y_i = x_i + epsilon_i + s_i,
     epsilon_i | tau_b ~ N(0, tau_b^-1),
@@ -224,14 +224,8 @@ def sparse_inverse_local_precision(state, args):
     return inverse_moment.clamp(min=eps, max=1.0 / eps)
 
 
-def _relative_reliability_power(relative_reliability, args):
-    """Apply the release keep gate without exposing retired alternatives."""
-    eta = float(args.vem_reliability_power_eta)
-    return relative_reliability.pow(eta)
-
-
 def _refresh_precision_fields(state, args):
-    """Invert the full residual-mixture variance before applying the keep gate."""
+    """Invert the residual mixture variance for each measurement."""
     eps = float(args.vem_eps)
     max_precision = 1.0 / eps
     band_precision = state["band_precision"].reshape(1, 1, -1).clamp(
@@ -261,31 +255,9 @@ def _refresh_precision_fields(state, args):
     base_observation_precision = torch.reciprocal(
         residual_mixture_variance.clamp(min=eps, max=1.0 / eps)
     ).clamp(min=eps, max=max_precision)
-    relative_reliability = (
-        base_observation_precision / conditional_precision
-    ).clamp(
-        min=max(
-            eps * eps,
-            torch.finfo(sparse_probability.dtype).tiny,
-        ),
-        max=1.0,
-    )
-    keep_gate = _relative_reliability_power(
-        relative_reliability,
-        args,
-    )
-    observation_precision = (
-        base_observation_precision * keep_gate
-    ).clamp(min=eps, max=max_precision)
-
     state["band_precision"] = band_precision.reshape(-1)
     state["conditional_precision"] = conditional_precision
-    state["sparse_inverse_local_precision"] = inverse_local_precision
-    state["base_observation_precision"] = base_observation_precision
-    state["residual_keep_gate_mean"] = keep_gate.mean()
-    state["residual_keep_gate_min"] = keep_gate.min()
-    state["residual_keep_gate_max"] = keep_gate.max()
-    state["observation_precision"] = observation_precision
+    state["observation_precision"] = base_observation_precision
     return state
 
 
@@ -434,21 +406,10 @@ def update_responsibility(
     return torch.exp(logits - stable_logsumexp(logits, dim=-1))
 
 
-def update_sparse_moment_fields(state, active_mean, active_var):
+def update_sparse_mean(state, active_mean):
     sparse_probability = state["responsibility"][..., COMPONENT_SPARSE]
-    active_second_moment = active_var + torch.square(active_mean)
     sparse_marginal_mean = sparse_probability * active_mean
-    sparse_marginal_second_moment = (
-        sparse_probability * active_second_moment
-    )
-    sparse_marginal_var = (
-        sparse_marginal_second_moment - torch.square(sparse_marginal_mean)
-    ).clamp_min(0.0)
-
-    state["sparse_active_mean"] = active_mean.detach()
-    state["sparse_active_var"] = active_var.detach()
     state["sparse_marginal_mean"] = sparse_marginal_mean.detach()
-    state["sparse_marginal_var"] = sparse_marginal_var.detach()
     return state
 
 
@@ -505,17 +466,8 @@ def update_band_precision(
     )
     error_per_band = torch.sum(expected_squared_error, dim=(0, 1))
     spatial_count = float(prior.shape[0] * prior.shape[1])
-    clean_sigma = max(
-        float(args.vem_clean_component_sigma),
-        math.sqrt(float(args.vem_min_variance)),
-    )
-    prior_strength = max(float(args.vem_clean_variance_prior_strength), 0.0)
-    posterior_shape = float(args.vem_sigma_a0) + 0.5 * (
-        spatial_count + prior_strength
-    )
-    posterior_rate = float(args.vem_sigma_b0) + 0.5 * (
-        error_per_band + prior_strength * clean_sigma * clean_sigma
-    )
+    posterior_shape = float(args.vem_sigma_a0) + 0.5 * spatial_count
+    posterior_rate = float(args.vem_sigma_b0) + 0.5 * error_per_band
     return torch.as_tensor(
         posterior_shape,
         device=observation.device,
@@ -551,12 +503,11 @@ def posterior_information(state, args):
     relative_reliability = (
         precision / conditional_precision
     ).clamp(min=0.0, max=1.0)
-    state["relative_observation_reliability"] = relative_reliability.detach()
     return precision, relative_reliability
 
 
 def initialize_latent_em_state(observation, args):
-    """Initialize all state needed by the release two-state update."""
+    """Initialize all state needed by the two-state update."""
     channels = observation.shape[-1]
     sparse_sigma = max(
         float(args.vem_outlier_component_sigma),
@@ -622,7 +573,7 @@ def initialize_latent_em_state(observation, args):
         state,
         args,
     )
-    state = update_sparse_moment_fields(state, active_mean, active_var)
+    state = update_sparse_mean(state, active_mean)
     return _refresh_precision_fields(state, args)
 
 
@@ -658,11 +609,7 @@ def refresh_sparse_posterior(prior, observation, state, args):
         sparse_active_var,
         args,
     ).detach()
-    state = update_sparse_moment_fields(
-        state,
-        sparse_active_mean,
-        sparse_active_var,
-    )
+    state = update_sparse_mean(state, sparse_active_mean)
     return state, sparse_active_mean, sparse_active_var
 
 
@@ -696,222 +643,13 @@ def final_e_only_refresh(prior, observation, state, args):
     return _refresh_precision_fields(state, args)
 
 
-def latent_em_free_energy_terms(state, prior, observation, args):
-    """Return the local variational diagnostics for the two-state model."""
-    eps = float(args.vem_eps)
-    responsibility = state["responsibility"].clamp_min(eps)
-    active_mean, active_var = sparse_active_posterior(
-        prior,
-        observation,
-        state,
-        args,
-    )
-    normal_log = dense_observation_expected_log_likelihood(
-        torch.square(observation - prior),
-        state,
-        args,
-    )
-    sparse_log = sparse_component_elbo(
-        prior,
-        observation,
-        state,
-        active_mean,
-        active_var,
-        args,
-    )
-    component_score = torch.stack((normal_log, sparse_log), dim=-1)
-    negative_component_score = -torch.mean(
-        torch.sum(responsibility * component_score, dim=-1)
-    )
-    mixture_prior = state["mixture_prior"].clamp_min(eps).reshape(
-        1,
-        1,
-        1,
-        COMPONENT_COUNT,
-    )
-    kl_mixture = torch.mean(
-        torch.sum(
-            responsibility
-            * (torch.log(responsibility) - torch.log(mixture_prior)),
-            dim=-1,
-        )
-    )
-    component_entropy = -torch.mean(
-        torch.sum(responsibility * torch.log(responsibility), dim=-1)
-    )
-    free_energy = negative_component_score + kl_mixture
-    return (
-        free_energy,
-        negative_component_score,
-        component_entropy,
-        kl_mixture,
-        sparse_log,
-    )
-
-
-@torch.no_grad()
-def lambda_projection_stats(state, args, max_points=262144):
-    """Compare uncapped old/new Lambda on the same posterior, for diagnostics.
-
-    Sample spatial locations deterministically while retaining every band.
-    The reported ratio precedes numerical precision bounds, the keep gate,
-    the prefit residual envelope, and the bridge scale/quantile cap.
-    """
-    probability = state["responsibility"][..., COMPONENT_SPARSE]
-    channels = int(probability.shape[-1])
-    pixel_count = int(probability.numel()) // channels
-    pixel_limit = max(int(max_points) // channels, 1)
-    stride = max(int(math.ceil(pixel_count / pixel_limit)), 1)
-    sampled_probability = probability.reshape(-1, channels)[
-        ::stride
-    ][:pixel_limit].to(dtype=torch.float64).clamp(0.0, 1.0)
-    sampled_inverse = state["sparse_inverse_local_precision"].reshape(
-        -1, channels
-    )[::stride][:pixel_limit].to(dtype=torch.float64)
-    band_precision = state["band_precision"].to(dtype=torch.float64)
-    sparse_variance = state["sparse_variance"].to(
-        dtype=torch.float64
-    ).clamp_min(float(args.vem_min_variance))
-    variance_ratio = 1.0 + band_precision * sparse_variance * sampled_inverse
-    old_over_new = (
-        1.0
-        + sampled_probability * (1.0 - sampled_probability)
-        * torch.square(variance_ratio - 1.0) / variance_ratio
-    )
-    quantiles = torch.quantile(
-        old_over_new.reshape(-1),
-        torch.tensor([0.5, 0.9, 0.99], device=old_over_new.device, dtype=torch.float64),
-    ).cpu().tolist()
-    return {
-        "vem_lambda_projection_variance_matching": 1.0,
-        "vem_lambda_ratio_sample_count": float(old_over_new.numel()),
-        "vem_lambda_ratio_spatial_stride": float(stride),
-        "vem_lambda_old_over_new_sample_mean": float(old_over_new.mean().cpu().item()),
-        "vem_lambda_old_over_new_sample_min": float(old_over_new.min().cpu().item()),
-        "vem_lambda_old_over_new_sample_max": float(old_over_new.max().cpu().item()),
-        "vem_lambda_old_over_new_sample_p50": float(quantiles[0]),
-        "vem_lambda_old_over_new_sample_p90": float(quantiles[1]),
-        "vem_lambda_old_over_new_sample_p99": float(quantiles[2]),
-    }
-
-
-def latent_em_stats(state, prior, observation, args):
-    """Return diagnostics used by progress logs and saved metrics."""
-    responsibility = state["responsibility"]
-    precision = state["observation_precision"].clamp_min(1e-12)
-    conditional_precision = state["conditional_precision"].clamp_min(1e-12)
-    free_energy, expected_nll, entropy, kl_mixture, sparse_log = (
-        latent_em_free_energy_terms(state, prior, observation, args)
-    )
-    stats = {
-        "vem_free_energy": float(free_energy.detach().cpu().item()),
-        "vem_expected_nll": float(expected_nll.detach().cpu().item()),
-        "vem_component_entropy": float(entropy.detach().cpu().item()),
-        "vem_kl_mixture": float(kl_mixture.detach().cpu().item()),
-        "vem_sparse_component_elbo_mean": float(
-            sparse_log.mean().detach().cpu().item()
-        ),
-        "vem_precision_mean": float(precision.mean().detach().cpu().item()),
-        "vem_precision_min": float(precision.min().detach().cpu().item()),
-        "vem_precision_max": float(precision.max().detach().cpu().item()),
-        "vem_band_precision_mean": float(
-            state["band_precision"].mean().detach().cpu().item()
-        ),
-        "vem_conditional_precision_mean": float(
-            conditional_precision.mean().detach().cpu().item()
-        ),
-        "vem_residual_keep_gate_mean": float(
-            state["residual_keep_gate_mean"].detach().cpu().item()
-        ),
-        "vem_residual_keep_gate_min": float(
-            state["residual_keep_gate_min"].detach().cpu().item()
-        ),
-        "vem_residual_keep_gate_max": float(
-            state["residual_keep_gate_max"].detach().cpu().item()
-        ),
-        "vem_sparse_probability_mean": float(
-            responsibility[..., COMPONENT_SPARSE].mean().detach().cpu().item()
-        ),
-        "vem_normal_probability_mean": float(
-            responsibility[..., COMPONENT_NORMAL].mean().detach().cpu().item()
-        ),
-        "vem_mixture_sparse_prior": float(
-            state["mixture_prior"][COMPONENT_SPARSE].detach().cpu().item()
-        ),
-        "vem_mixture_normal_prior": float(
-            state["mixture_prior"][COMPONENT_NORMAL].detach().cpu().item()
-        ),
-        "vem_sparse_l1": float(
-            torch.mean(torch.abs(state["sparse_marginal_mean"]))
-            .detach()
-            .cpu()
-            .item()
-        ),
-        "vem_sparse_var_mean": float(
-            state["sparse_marginal_var"].mean().detach().cpu().item()
-        ),
-        "vem_sparse_local_precision_mean": float(
-            state["sparse_local_precision"].mean().detach().cpu().item()
-        ),
-        "vem_base_observation_precision_mean": float(
-            state["base_observation_precision"]
-            .mean()
-            .detach()
-            .cpu()
-            .item()
-        ),
-        "vem_two_state_reliability_mean": float(
-            state["relative_observation_reliability"]
-            .mean()
-            .detach()
-            .cpu()
-            .item()
-        ),
-        "vem_two_state_reliability_min": float(
-            state["relative_observation_reliability"]
-            .min()
-            .detach()
-            .cpu()
-            .item()
-        ),
-        "vem_two_state_reliability_max": float(
-            state["relative_observation_reliability"]
-            .max()
-            .detach()
-            .cpu()
-            .item()
-        ),
-    }
-    stats.update(lambda_projection_stats(state, args))
-    nu_sparse = float(args.vem_sparse_student_nu)
-    if nu_sparse > 2.0:
-        marginal_variance = state["sparse_variance"] * (
-            nu_sparse / (nu_sparse - 2.0)
-        )
-        stats["vem_sparse_student_marginal_variance_mean"] = float(
-            marginal_variance.mean().detach().cpu().item()
-        )
-    return stats
-
-
-def _replace_precision_stats(stats, precision):
-    precision_mean = float(precision.mean().detach().cpu().item())
-    precision_min = float(precision.min().detach().cpu().item())
-    precision_max = float(precision.max().detach().cpu().item())
-    stats["vem_precision_mean"] = precision_mean
-    stats["vem_precision_min"] = precision_min
-    stats["vem_precision_max"] = precision_max
-
-
-
-
 def _latent_em_step_core(
     prior,
     observation,
     state,
     args,
 ):
-    """Perform one detached outer update of the release noise posterior."""
+    """Perform one detached outer update of the noise posterior."""
     prior_hwc = prior.detach().to(dtype=torch.float32)
     observation_hwc = observation.detach().to(
         device=prior.device,
@@ -951,23 +689,11 @@ def _latent_em_step_core(
             detached_state[name] = value.detach()
         else:
             detached_state[name] = value
-    stats = latent_em_stats(
-        detached_state,
-        prior_hwc,
-        observation_hwc,
-        args,
-    )
-    sparse_probability = detached_state["responsibility"][
-        ..., COMPONENT_SPARSE
-    ].detach()
     return {
         "state": detached_state,
         "precision": precision.detach(),
         "reliability": reliability.detach(),
-        "sparse_probability": sparse_probability,
-        "stats": stats,
     }
-
 
 
 def _coerce_band_observation_mask(observation_mask, full_shape, device):
@@ -1058,10 +784,6 @@ def _annotate_bandmiss_result(result, observed_band_mask, full_shape):
 
     precision_observed = result["precision"].detach()
     reliability_observed = result["reliability"].detach()
-    sparse_probability_observed = result["sparse_probability"].detach()
-    result["precision_observed"] = precision_observed
-    result["reliability_observed"] = reliability_observed
-    result["sparse_probability_observed"] = sparse_probability_observed
     result["precision"] = _expand_active_bands(
         precision_observed,
         observed_band_mask,
@@ -1074,29 +796,6 @@ def _annotate_bandmiss_result(result, observed_band_mask, full_shape):
         full_shape,
         0.0,
     ).detach()
-    # A missing measurement is maximally non-clean for hard-threshold bridge
-    # gating, while its actual precision/reliability remains exactly zero.
-    result["sparse_probability"] = _expand_active_bands(
-        sparse_probability_observed,
-        observed_band_mask,
-        full_shape,
-        1.0,
-    ).detach()
-
-    observed_count = int(torch.count_nonzero(observed_band_mask).item())
-    missing_count = int(full_shape[-1]) - observed_count
-    stats = result["stats"]
-    stats["vem_observed_band_count"] = float(observed_count)
-    stats["vem_missing_band_count"] = float(missing_count)
-    stats["vem_observed_band_fraction"] = float(
-        observed_count / max(float(full_shape[-1]), 1.0)
-    )
-    stats["vem_full_precision_mean"] = float(
-        result["precision"].mean().detach().cpu().item()
-    )
-    stats["vem_full_reliability_mean"] = float(
-        result["reliability"].mean().detach().cpu().item()
-    )
     return result
 
 

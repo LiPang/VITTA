@@ -5,7 +5,6 @@ gt_key: gt
 mask_key: bandmiss_mask
 missing_indices_key: bandmiss_indices
 mask_convention: missing_one
-bandmiss_init: linear
 timesteps: 1000
 vs2m_spatial_rank: 24
 vs2m_spectral_rank: 8
@@ -20,4 +19,3 @@ vs2m_ema_weight: 0.99
 vem_mixture_prior_strength: 786432
 vem_update_interval: 150
 output_dir: ${OUTPUT_ROOT}/bandmiss/houston18/r4_s3407
-result_csv: ${OUTPUT_ROOT}/bandmiss/houston18/r4_s3407/summary.csv

@@ -8,7 +8,6 @@ missing.  Full-cube and compact observed-only inputs are both supported.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
@@ -23,73 +22,6 @@ class BandMissingObservation:
     initial_reconstruction_chw: np.ndarray
     observed_band_mask: np.ndarray
     input_was_compact: bool
-
-    @property
-    def missing_band_mask(self) -> np.ndarray:
-        return np.logical_not(self.observed_band_mask)
-
-    @property
-    def observed_band_indices(self) -> np.ndarray:
-        return np.flatnonzero(self.observed_band_mask)
-
-    @property
-    def missing_band_indices(self) -> np.ndarray:
-        return np.flatnonzero(self.missing_band_mask)
-
-
-_RANGE_PATTERN = re.compile(r"^([+-]?\d+)\s*[-:]\s*([+-]?\d+)$")
-_INTEGER_PATTERN = re.compile(r"^[+-]?\d+$")
-
-
-def parse_band_index_spec(
-    spec: str,
-    *,
-    index_base: int = 0,
-    channel_count: Optional[int] = None,
-) -> np.ndarray:
-    """Parse an inclusive comma-separated band-index specification.
-
-    Examples are ``"2,5-8,11"`` and ``"1:4"``.  The returned indices are
-    always zero based, sorted, and unique.
-    """
-
-    text = str(spec).strip()
-    if not text:
-        return np.empty((0,), dtype=np.int64)
-    if int(index_base) not in (0, 1):
-        raise ValueError("index_base must be 0 or 1")
-
-    indices = set()
-    for raw_token in text.split(","):
-        token = raw_token.strip()
-        if not token:
-            raise ValueError(f"Empty token in band index specification: {spec!r}")
-        match = _RANGE_PATTERN.match(token)
-        if match is not None:
-            start = int(match.group(1)) - int(index_base)
-            end = int(match.group(2)) - int(index_base)
-            if end < start:
-                raise ValueError(
-                    f"Descending band range {token!r} is not supported"
-                )
-            indices.update(range(start, end + 1))
-        elif _INTEGER_PATTERN.match(token) is not None:
-            indices.add(int(token) - int(index_base))
-        else:
-            raise ValueError(
-                f"Invalid band index token {token!r} in {spec!r}"
-            )
-
-    ordered = np.asarray(sorted(indices), dtype=np.int64)
-    if ordered.size and int(ordered[0]) < 0:
-        raise ValueError("Band indices must be nonnegative after index-base conversion")
-    if channel_count is not None and ordered.size:
-        if int(ordered[-1]) >= int(channel_count):
-            raise ValueError(
-                f"Band index {int(ordered[-1])} is outside [0, "
-                f"{int(channel_count) - 1}]"
-            )
-    return ordered
 
 
 def _binary_mask_values(mask: np.ndarray) -> np.ndarray:
@@ -159,7 +91,6 @@ def infer_mask_channel_count(
             return int(values.shape[0])
         if tuple(values.shape[:2]) == (height, width):
             return int(values.shape[2])
-    singleton_axes = [axis for axis, size in enumerate(values.shape) if size == 1]
     non_singleton = [size for size in values.shape if size != 1]
     if len(non_singleton) == 1:
         return int(non_singleton[0])
@@ -306,8 +237,6 @@ def expand_observation_to_full_cube(
 def fill_missing_bands(
     observation_chw: np.ndarray,
     observed_band_mask: np.ndarray,
-    *,
-    method: str = "linear",
 ) -> np.ndarray:
     """Construct a deterministic full-cube initialization for VS2M."""
 
@@ -315,14 +244,9 @@ def fill_missing_bands(
     observed = np.asarray(observed_band_mask, dtype=bool).reshape(-1)
     if observation.ndim != 3 or observation.shape[0] != observed.shape[0]:
         raise ValueError("Observation and observed-band mask have incompatible shapes")
-    if method not in {"linear", "nearest", "zero"}:
-        raise ValueError("bandmiss initialization must be linear, nearest, or zero")
 
     filled = observation.copy()
     missing_indices = np.flatnonzero(~observed)
-    if method == "zero" or missing_indices.size == 0:
-        filled[missing_indices] = 0.0
-        return filled
 
     observed_indices = np.flatnonzero(observed)
     for index in missing_indices:
@@ -337,11 +261,6 @@ def fill_missing_bands(
             filled[index] = observation[int(right)]
         elif right is None:
             filled[index] = observation[int(left)]
-        elif method == "nearest":
-            if int(index - left) <= int(right - index):
-                filled[index] = observation[int(left)]
-            else:
-                filled[index] = observation[int(right)]
         else:
             weight = float(index - left) / float(right - left)
             filled[index] = (
@@ -354,8 +273,6 @@ def fill_missing_bands(
 def build_band_missing_observation(
     inputs_chw: np.ndarray,
     observed_band_mask: np.ndarray,
-    *,
-    initialization: str = "linear",
 ) -> BandMissingObservation:
     full_observation, compact = expand_observation_to_full_cube(
         inputs_chw,
@@ -364,7 +281,6 @@ def build_band_missing_observation(
     initial = fill_missing_bands(
         full_observation,
         observed_band_mask,
-        method=initialization,
     )
     return BandMissingObservation(
         observation_chw=np.ascontiguousarray(full_observation, dtype=np.float32),

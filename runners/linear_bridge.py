@@ -8,12 +8,10 @@ Orthogonal-row operators use DDS2M's analytic independent-block principle.
 
 from __future__ import annotations
 
-import time
-
 import torch
 from tqdm import tqdm
 
-from runners.reliability_bridge import _bridge_stats, observed_reliability_three_case_bridge_update
+from runners.reliability_bridge import observed_reliability_three_case_bridge_update
 from runners.spatial_basis import SpatialSingularBasis
 
 
@@ -46,26 +44,10 @@ class LinearObservationBridge(SpatialSingularBasis):
         self._factor_cache = None
         self._cache_kind = "shared"
         self._cached_precision = None
-        self._eigh_count = 0
-        self._double_count = 0
-        self._max_probe_error = 0.0
-        self._refresh_seconds = 0.0
         diagonal = self.gram.diagonal()
         self._orthogonal_rows = bool(torch.count_nonzero(self.gram - torch.diag(diagonal)).item() == 0)
         self._row_norm = diagonal.clamp_min(0).sqrt().to(dtype=self.dtype)
         self._row_inverse = torch.where(self._row_norm > 0, self._row_norm.reciprocal(), 0)
-        self.setup_stats.update({
-            "linear_bridge_spatial_rank": self.physical_rank,
-            "linear_bridge_covariance_projection": "exact_precision_whitened_operator",
-            "linear_bridge_covariance_cross_terms_retained": True,
-            "linear_bridge_measurement_center": "raw_lrms",
-            "linear_bridge_affine_offset": "D_of_hr_ones",
-            "linear_bridge_precision_floor": 0.0,
-            "linear_bridge_zero_precision_policy": "remove_only_unobserved_weighted_rows",
-            "linear_bridge_eigh_dtype": self.eigh_dtype,
-            "linear_bridge_band_chunk_size": self.band_chunk_size,
-            "linear_bridge_gpu_cache_mb": self.gpu_cache_mb,
-        })
 
     def _allocate_cache(self):
         shape = (self.channels, self.lr_count, self.rank)
@@ -101,12 +83,10 @@ class LinearObservationBridge(SpatialSingularBasis):
         normalized = weighted / scale
         use_double = force_double or self.dtype == torch.float64 or self.eigh_dtype == "float64"
         values, vectors = torch.linalg.eigh(normalized if use_double else normalized.float())
-        self._eigh_count += 1
         # Rank-deficient or poorly conditioned spectra need double precision.
         if not use_double and float(values[0].item()) <= 1e-4 * float(values[-1].item()):
             values, vectors = torch.linalg.eigh(normalized)
             use_double = True
-        self._double_count += int(use_double)
         if not bool(torch.isfinite(values).all().item()):
             raise ValueError("The weighted Gram spectrum is not finite")
         if float(values[0].item()) < -1e-7 * float(values[-1].item()):
@@ -124,7 +104,6 @@ class LinearObservationBridge(SpatialSingularBasis):
             if not use_double:
                 return self._weighted_band(precision, force_double=True)
             raise ValueError("Weighted singular vectors failed the physical project/lift check")
-        self._max_probe_error = max(self._max_probe_error, float(error.item()))
         return factor, singulars
 
     @torch.no_grad()
@@ -144,7 +123,6 @@ class LinearObservationBridge(SpatialSingularBasis):
             precision = precision_hwc.detach().to(device=self.device, dtype=self.dtype)
             if not bool(torch.isfinite(precision).all().item()) or bool((precision < 0).any().item()):
                 raise ValueError("The observation precision must be finite and nonnegative")
-        started = time.perf_counter()
         precision_cr = precision.permute(2, 0, 1).reshape(self.channels, self.lr_count)
         changed = self._cached_precision is None or not torch.equal(precision_cr, self._cached_precision)
         if changed:
@@ -165,14 +143,8 @@ class LinearObservationBridge(SpatialSingularBasis):
         self.noise_std_over_s = torch.where(self.observed_mode_mask, self._weighted_singulars.reciprocal(), 0)
         y_diffusion = (2.0 * observation - self._affine_offset_lr[..., None]).permute(2, 0, 1).reshape(self.channels, self.lr_count)
         self.observation_modes = self._project_lr(y_diffusion.unsqueeze(0))[0]
-        self._uses_reliability_precision = precision_hwc is not None
-        self._zero_precision_count = int((precision_cr == 0).sum().item())
         self._observed_mode_count = int(self.observed_mode_mask.sum().item())
         self._conditioning_enabled = self._observed_mode_count > 0
-        self._refresh_count += 1
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        self._refresh_seconds += time.perf_counter() - started
 
     def _project_lr(self, values):
         if self._cache_kind == "orthogonal_rows":
@@ -183,57 +155,7 @@ class LinearObservationBridge(SpatialSingularBasis):
         return projected * self.observed_mode_mask
 
     @torch.no_grad()
-    def project(self, value_bchw):
-        """Apply the current weighted V.T with padded null modes."""
-        self._validate_bchw(value_bchw)
-        return self._project_lr(self.downsampler.forward_chw(value_bchw).reshape(value_bchw.shape[0], self.channels, self.lr_count))
-
-    @torch.no_grad()
-    def lift(self, modes_bcr):
-        """Apply the current V without allocating an HR singular-vector basis."""
-        if modes_bcr.ndim != 3 or tuple(modes_bcr.shape[1:]) != (self.channels, self.rank):
-            raise ValueError("The modal tensor must have its declared BCR shape")
-        if modes_bcr.device != self.device or modes_bcr.dtype != self.dtype:
-            raise ValueError("The modal tensor must use the bridge device and dtype")
-        modes = modes_bcr * self.observed_mode_mask
-        if self._cache_kind == "orthogonal_rows":
-            lr = modes * self._row_inverse
-        else:
-            lr = torch.empty(modes.shape[0], self.channels, self.lr_count, device=self.device, dtype=self.dtype)
-            for start, end, factor in self._factor_chunks():
-                lr[:, start:end] = torch.einsum("bcr,cmr->bcm", modes[:, start:end], factor)
-        return self.downsampler.backproject_chw(lr.reshape(modes.shape[0], self.channels, *self.lr_shape))
-
-    def _stats(self, sigma):
-        thresholds = self.noise_std_over_s[self.observed_mode_mask]
-        data, noise = sigma > thresholds, sigma < thresholds
-        variance = sigma.square() - thresholds[data].square()
-        count = self._observed_mode_count
-        stats = _bridge_stats(mode="exact_whitened_reliability_three_case_with_nullspace",
-                              observed_noise_std=thresholds if count else sigma.new_zeros(1),
-                              observed_transition_variance=variance,
-                              data_count=float(data.sum().item()), noise_count=float(noise.sum().item()),
-                              equal_count=float((~(data | noise)).sum().item()), observed_count=count,
-                              unobserved_count=self.channels * self.hr_count - count)
-        stats.update(self.setup_stats)
-        stats.update({
-            "nullspace_bridge_dims": float(self.channels * self.hr_count - count),
-            "observed_bridge_uses_reliability_precision": float(self._uses_reliability_precision),
-            "observed_bridge_uses_two_state_target": 0.0,
-            "linear_bridge_conditioning_enabled": self._conditioning_enabled,
-            "linear_bridge_zero_precision_site_count": self._zero_precision_count,
-            "linear_bridge_unsupported_modal_count": self.channels * self.rank - count,
-            "linear_bridge_precision_refresh_count": self._refresh_count,
-            "linear_bridge_weighted_eigendecomposition_count": self._eigh_count,
-            "linear_bridge_double_precision_eigendecomposition_count": self._double_count,
-            "linear_bridge_weighted_project_lift_max_relative_error": self._max_probe_error,
-            "linear_bridge_refresh_seconds_total": self._refresh_seconds,
-            "linear_bridge_factor_cache": self._cache_kind,
-        })
-        return stats
-
-    @torch.no_grad()
-    def step(self, x0_bchw, estimated_noise_bchw, sigma_next, eta_c, *, gaussian_noise_bchw=None):
+    def step(self, x0_bchw, estimated_noise_bchw, sigma_next, eta_c):
         """Apply the shared transition while streaming each band's basis once."""
         self._validate_bchw(x0_bchw)
         self._validate_bchw(estimated_noise_bchw)
@@ -248,17 +170,12 @@ class LinearObservationBridge(SpatialSingularBasis):
             raise ValueError("The next diffusion sigma must be a finite nonnegative scalar")
         sigma = sigma.reshape(())
         if float(sigma.item()) == 0:
-            return x0_bchw.detach().clone(), self._stats(sigma)
-        if gaussian_noise_bchw is None:
-            gaussian_noise_bchw = torch.randn_like(x0_bchw)
-        else:
-            self._validate_bchw(gaussian_noise_bchw)
-            if gaussian_noise_bchw.shape != x0_bchw.shape:
-                raise ValueError("The Gaussian noise must share the endpoint BCHW shape")
+            return x0_bchw.detach().clone()
+        gaussian_noise_bchw = torch.randn_like(x0_bchw)
         deterministic_std = sigma * (1.0 - float(eta_c)**2)**0.5
         ambient = x0_bchw + deterministic_std * estimated_noise_bchw + sigma * float(eta_c) * gaussian_noise_bchw
         if not self._conditioning_enabled:
-            return ambient, self._stats(sigma)
+            return ambient
         batch = x0_bchw.shape[0]
         inputs = [x0_bchw, ambient]
         if float(eta_c) != 1.0:
@@ -275,12 +192,12 @@ class LinearObservationBridge(SpatialSingularBasis):
             et_modes = modes[2].reshape(batch, -1) if len(inputs) == 3 else torch.zeros_like(endpoint)
             singulars = self._weighted_singulars[start:end].reshape(-1)
             observation = self.observation_modes[start:end].reshape(1, -1).expand(batch, -1)
-            next_modes, _ = observed_reliability_three_case_bridge_update(
+            next_modes = observed_reliability_three_case_bridge_update(
                 endpoint, sigma, singulars, observation,
                 self.noise_std_over_s[start:end].reshape(-1), (observation - endpoint) * singulars,
-                eta_c, et_v=et_modes, observed_mask=mask.reshape(-1), collect_stats=False)
+                eta_c, et_v=et_modes, observed_mask=mask.reshape(-1), streaming=True)
             correction = (next_modes.reshape(batch, end - start, self.rank) - ambient_modes) * mask
             lr_correction[:, start:end] = (correction * self._row_inverse if factor is None
                                           else torch.einsum("bcr,cmr->bcm", correction, factor))
         result = ambient + self.downsampler.backproject_chw(lr_correction.reshape(batch, self.channels, *self.lr_shape))
-        return result, self._stats(sigma)
+        return result

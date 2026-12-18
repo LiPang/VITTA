@@ -14,14 +14,3 @@ def spatial_noise_input(batch, channels, height, width):
         np.float32
     )
     return torch.from_numpy(values)
-
-
-def spectral_noise_input(batch, spectral_size):
-    """Return the seeded uniform spectral-FCN input used by native VS2M."""
-    values = torch.empty(
-        (int(batch), 1, int(spectral_size)),
-        dtype=torch.float32,
-    )
-    values.uniform_(-0.5, 0.5)
-    return values
-
