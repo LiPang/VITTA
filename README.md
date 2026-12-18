@@ -13,8 +13,7 @@
 </p>
 
 <p align="center">
-  <strong>ICLR 2027</strong> &nbsp; | &nbsp;
-  <a href="https://openreview.net/forum?id=EjgiqKhfDt">OpenReview</a>
+  <strong>ICLR 2027</strong>
 </p>
 
 [![VITTA framework](assets/framework.png)](assets/framework.png)
@@ -57,7 +56,6 @@ Each run saves `restoration.mat` and `metrics.json` under `results/`.
                for Hyperspectral Image Restoration},
   author    = {Pang, Li and Liu, Suyuan and Meng, Deyu and Cao, Xiangyong},
   booktitle = {The Fifteenth International Conference on Learning Representations},
-  year      = {2027},
-  url       = {https://openreview.net/forum?id=EjgiqKhfDt}
+  year      = {2027}
 }
 ```
