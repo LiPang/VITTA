@@ -48,3 +48,16 @@ python main.py --config configs/pansharpening_chikusei.yaml
 ```
 
 Each run saves `restoration.mat` and `metrics.json` under `results/`.
+
+## Citation
+
+```bibtex
+@inproceedings{pang2027vitta,
+  title     = {Self-Supervised Variational Diffusion with Temporal {Tucker} Modeling
+               for Hyperspectral Image Restoration},
+  author    = {Pang, Li and Liu, Suyuan and Meng, Deyu and Cao, Xiangyong},
+  booktitle = {The Fifteenth International Conference on Learning Representations},
+  year      = {2027},
+  url       = {https://openreview.net/forum?id=EjgiqKhfDt}
+}
+```
