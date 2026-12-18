@@ -13,19 +13,21 @@ from runners.bandmiss import (
     infer_mask_channel_count,
     normalize_observed_band_mask,
     observed_mask_from_missing_indices,
+    parse_band_index_spec,
 )
 from runners.VS2M import VS2M
 from runners.metrics import compute_metrics_batch
 from runners.pansharpening import (
     KnownDownsamplingOperator,
     estimate_blind_pan_response,
+    gradient_components,
     prepare_pansharpening_observation,
     scalar_ratio_from_array,
 )
 
 
 def get_beta_schedule(*, beta_start, beta_end, num_diffusion_timesteps):
-    """Return the linear diffusion schedule."""
+    """Return the fixed linear diffusion schedule used by the release."""
     return np.linspace(
         beta_start,
         beta_end,
@@ -132,7 +134,13 @@ def _uniform_exact_timestep_sequence(num_timesteps, requested_steps):
 
 
 def _make_timestep_sequence(args, num_timesteps):
-    return _uniform_exact_timestep_sequence(num_timesteps, args.timesteps)
+    if args.timestep_grid == "uniform_exact":
+        return _uniform_exact_timestep_sequence(
+            num_timesteps,
+            args.timesteps,
+        )
+    skip = max(int(num_timesteps) // int(args.timesteps), 1)
+    return list(range(0, int(num_timesteps), skip))
 
 
 def _validate_chw(name, array):
@@ -185,60 +193,76 @@ def _missing_indices_from_mat(values, channel_count):
 
 def _prepare_bandmiss_observation(mat, inputs, args):
     input_channels, height, width = _validate_chw("inputs", inputs)
-    mask_array = _optional_mat_array_from_candidates(
-        mat,
-        args.mask_key,
-        "bandmiss_mask,mask",
-    )
-    missing_index_array = _optional_mat_array_from_candidates(
-        mat,
-        args.missing_indices_key,
-        "bandmiss_indices,missing_band_indices",
-    )
-    if mask_array is None and missing_index_array is None:
-        raise KeyError(
-            "--operator bandmiss requires known missing locations. Supply "
-            "a MAT mask or MAT missing-band indices."
-        )
-    full_channels = (
-        infer_mask_channel_count(mask_array, spatial_shape=(height, width))
-        if mask_array is not None else input_channels
-    )
-    mask_from_array = None
-    if mask_array is not None:
-        mask_from_array = normalize_observed_band_mask(
-            mask_array,
+    missing_spec = str(args.missing_bands).strip()
+    if missing_spec:
+        # CLI indices refer to the full input cube.
+        full_channels = input_channels
+        missing_indices = parse_band_index_spec(
+            missing_spec,
+            index_base=int(args.band_index_base),
             channel_count=int(full_channels),
-            spatial_shape=(height, width),
-            convention=str(args.mask_convention),
         )
-    mask_from_indices = None
-    if missing_index_array is not None:
-        mat_missing_indices = _missing_indices_from_mat(
-            missing_index_array,
+        observed_band_mask = observed_mask_from_missing_indices(
             int(full_channels),
+            missing_indices,
         )
-        mask_from_indices = observed_mask_from_missing_indices(
-            int(full_channels),
-            mat_missing_indices,
-        )
-    if mask_from_array is not None and mask_from_indices is not None:
-        if not np.array_equal(mask_from_array, mask_from_indices):
-            raise ValueError(
-                "The MAT missing-band mask and missing-band indices disagree"
-            )
-        observed_band_mask = mask_from_indices
-        mask_source = "mat_mask_and_missing_indices"
-    elif mask_from_indices is not None:
-        observed_band_mask = mask_from_indices
-        mask_source = "mat_missing_indices"
+        mask_source = "cli_missing_bands"
     else:
-        observed_band_mask = mask_from_array
-        mask_source = "mat_mask"
+        mask_array = _optional_mat_array_from_candidates(
+            mat,
+            args.mask_key,
+            "bandmiss_mask,mask",
+        )
+        missing_index_array = _optional_mat_array_from_candidates(
+            mat,
+            args.missing_indices_key,
+            "bandmiss_indices,missing_band_indices",
+        )
+        if mask_array is None and missing_index_array is None:
+            raise KeyError(
+                "--operator bandmiss requires known missing locations. Supply "
+                "a MAT mask, MAT missing-band indices, or --missing_bands."
+            )
+        full_channels = (
+            infer_mask_channel_count(mask_array, spatial_shape=(height, width))
+            if mask_array is not None else input_channels
+        )
+        mask_from_array = None
+        if mask_array is not None:
+            mask_from_array = normalize_observed_band_mask(
+                mask_array,
+                channel_count=int(full_channels),
+                spatial_shape=(height, width),
+                convention=str(args.mask_convention),
+            )
+        mask_from_indices = None
+        if missing_index_array is not None:
+            mat_missing_indices = _missing_indices_from_mat(
+                missing_index_array,
+                int(full_channels),
+            )
+            mask_from_indices = observed_mask_from_missing_indices(
+                int(full_channels),
+                mat_missing_indices,
+            )
+        if mask_from_array is not None and mask_from_indices is not None:
+            if not np.array_equal(mask_from_array, mask_from_indices):
+                raise ValueError(
+                    "The MAT missing-band mask and missing-band indices disagree"
+                )
+            observed_band_mask = mask_from_indices
+            mask_source = "mat_mask_and_missing_indices"
+        elif mask_from_indices is not None:
+            observed_band_mask = mask_from_indices
+            mask_source = "mat_missing_indices"
+        else:
+            observed_band_mask = mask_from_array
+            mask_source = "mat_mask"
 
     prepared = build_band_missing_observation(
         inputs,
         observed_band_mask,
+        initialization=str(args.bandmiss_init),
     )
     return {
         "observation_chw": prepared.observation_chw,
@@ -317,11 +341,17 @@ class Diffusion:
         self.betas = torch.from_numpy(betas).float().to(self.device)
         self.num_timesteps = int(self.betas.shape[0])
 
-    def sample(self, image_folder):
+    def sample(self, logger, image_folder):
         metrics, final_hwc = self._restore(image_folder)
         metrics.update(_evaluate_final(self.args.data_path, final_hwc, self.args))
-        if metrics["ground_truth_available"]:
-            print(f"Final PSNR {metrics['psnr']:.6f} dB, SSIM {metrics['ssim']:.6f}, SAM {metrics['sam']:.6f} rad")
+        if logger is not None:
+            if metrics["ground_truth_available"]:
+                logger.info(
+                    "Final PSNR %.6f dB, SSIM %.6f, SAM %.6f rad",
+                    metrics["psnr"], metrics["ssim"], metrics["sam"],
+                )
+            else:
+                logger.info("Restoration complete. No reference metrics computed.")
         return metrics
 
     def _restore(self, image_folder):
@@ -415,13 +445,18 @@ class Diffusion:
         sync_if_cuda(self.device)
         model_start = time.perf_counter()
         model = VS2M(
+            args.rank,
             initial_reconstruction_hwc,
+            args.beta,
             config.model.lr,
             device=self.device,
             vs2m_trajectory_length=trajectory_length,
+            vs2m_model=args.vs2m_model,
             vs2m_time_rank=args.vs2m_time_rank,
             vs2m_spatial_rank=args.vs2m_spatial_rank,
             vs2m_spectral_rank=args.vs2m_spectral_rank,
+            vs2m_data_loss_weight=1.0,
+            vs2m_kl_weight=args.vs2m_kl_weight,
             vs2m_spectral_smooth=args.vs2m_spectral_smooth,
             vs2m_bias_spectral_smooth_scale=(
                 args.vs2m_bias_spectral_smooth_scale
@@ -431,6 +466,15 @@ class Diffusion:
                 args.vs2m_two_state_spectral_power
             ),
             vs2m_trajectory_curvature=args.vs2m_trajectory_curvature,
+            vs2m_trajectory_spectral_proximal=(
+                args.vs2m_trajectory_spectral_proximal
+            ),
+            vs2m_trajectory_spectral_smooth_proximal=(
+                args.vs2m_trajectory_spectral_smooth_proximal
+            ),
+            vs2m_trajectory_spectral_proximal_start=(
+                args.vs2m_trajectory_spectral_proximal_start
+            ),
             vs2m_bias_init=args.vs2m_bias_init,
             vs2m_bias_value=args.vs2m_bias_value,
             vs2m_ema_weight=args.vs2m_ema_weight,
@@ -453,8 +497,23 @@ class Diffusion:
             model,
             timestep_sequence,
         )
+        metrics.update(model.get_diagnostics())
         final_hwc = final_hwc.detach()
         attach_restore_resources(metrics, self.device, restore_start)
+        observed_band_mask_cpu = torch.from_numpy(observed_band_mask_np)
+        observed_prediction = final_hwc[..., observed_band_mask_cpu]
+        observed_measurement = observation_hwc.detach().cpu()[
+            ...,
+            observed_band_mask_cpu,
+        ]
+        observed_difference = observed_prediction - observed_measurement
+        metrics["observed_measurement_rmse"] = float(
+            torch.sqrt(torch.mean(torch.square(observed_difference))).item()
+        )
+        metrics["observed_measurement_mae"] = float(
+            torch.mean(torch.abs(observed_difference)).item()
+        )
+
         output_directory = Path(image_folder)
         if not args.skip_mat_output:
             output_values = final_hwc.detach().cpu().numpy().astype(
@@ -486,6 +545,7 @@ class Diffusion:
                 "operator": str(args.operator),
                 "mask_source": str(prepared.get("mask_source", "all_observed")),
                 "mask_convention": str(args.mask_convention),
+                "bandmiss_init": str(args.bandmiss_init),
                 "input_was_compact": bool(prepared["input_was_compact"]),
                 "observed_band_count": int(np.count_nonzero(observed_band_mask_np)),
                 "missing_band_count": int(np.count_nonzero(missing_band_mask_np)),
@@ -498,6 +558,9 @@ class Diffusion:
                 ],
                 "seed": int(args.seed),
                 "timesteps": int(args.timesteps),
+                "timestep_grid": str(args.timestep_grid),
+                "rank": int(args.rank),
+                "vs2m_model": str(args.vs2m_model),
                 "vs2m_spatial_rank": int(args.vs2m_spatial_rank),
                 "vs2m_spectral_rank": int(args.vs2m_spectral_rank),
                 "vs2m_time_rank": int(args.vs2m_time_rank),
@@ -515,6 +578,15 @@ class Diffusion:
                 ),
                 "vs2m_trajectory_curvature": float(
                     args.vs2m_trajectory_curvature
+                ),
+                "vs2m_trajectory_spectral_proximal": float(
+                    args.vs2m_trajectory_spectral_proximal
+                ),
+                "vs2m_trajectory_spectral_smooth_proximal": float(
+                    args.vs2m_trajectory_spectral_smooth_proximal
+                ),
+                "vs2m_trajectory_spectral_proximal_start": float(
+                    args.vs2m_trajectory_spectral_proximal_start
                 ),
                 "vem_noise_model": (
                     "bandwise_gaussian_plus_spike_student_t"
@@ -554,7 +626,8 @@ class Diffusion:
         config = self.config
         names = _candidate_keys(args.input_key, "N_LRHS,N_LRMS,inputs,lrms")
         names.extend(_candidate_keys(args.pan_key, "I_PAN,PAN,pan"))
-        names.extend(_candidate_keys(args.ratio_key, "ratio,scale,scale_factor"))
+        if not args.pansharpen_ratio:
+            names.extend(_candidate_keys(args.ratio_key, "ratio,scale,scale_factor"))
         observation_mat = _load_observations(data_path, names, args.gt_key)
         available_keys = set(observation_mat)
         lrms_key = _key_from_available_candidates(
@@ -570,22 +643,30 @@ class Diffusion:
             "PAN",
         )
         inference_keys = [lrms_key, pan_key]
-        ratio_key = _key_from_available_candidates(
-            available_keys,
-            args.ratio_key,
-            "ratio,scale,scale_factor",
-            "pansharpening ratio",
-        )
-        inference_keys.append(ratio_key)
+        ratio_key = None
+        if int(args.pansharpen_ratio) > 0:
+            ratio = int(args.pansharpen_ratio)
+            ratio_source = "cli"
+        else:
+            ratio_key = _key_from_available_candidates(
+                available_keys,
+                args.ratio_key,
+                "ratio,scale,scale_factor",
+                "pansharpening ratio",
+            )
+            inference_keys.append(ratio_key)
+            ratio_source = "mat"
 
         lrms = np.asarray(observation_mat[lrms_key], dtype=np.float32)
         pan = np.asarray(observation_mat[pan_key], dtype=np.float32)
-        ratio = scalar_ratio_from_array(observation_mat[ratio_key])
+        if ratio_key is not None:
+            ratio = scalar_ratio_from_array(observation_mat[ratio_key])
         del observation_mat
         prepared = prepare_pansharpening_observation(
             lrms,
             pan,
             ratio,
+            initialization=str(args.pansharpen_init),
         )
         # Only the observation keys above are loaded before inference.  Ground
         # truth, when present, is loaded in a separate MAT read after the HR
@@ -608,6 +689,7 @@ class Diffusion:
         downsampler = KnownDownsamplingOperator(
             ratio=prepared.ratio,
             hr_shape=(prepared.hr_height, prepared.hr_width),
+            mode=str(args.downsample_operator),
             mtf_gnyq=float(args.mtf_gnyq),
             mtf_kernel_size=int(args.mtf_kernel_size),
             device=self.device,
@@ -618,16 +700,32 @@ class Diffusion:
         sync_if_cuda(self.device)
         response_start = time.perf_counter()
         low_resolution_pan = downsampler.downsample_pan(pan_hw)
-        response_initialization = estimate_blind_pan_response(
-            lrms_hwc,
-            low_resolution_pan,
-            steps=int(args.pan_response_init_steps),
-            learning_rate=float(args.pan_response_init_lr),
-            smoothness_weight=float(
-                args.pan_response_init_smoothness
-            ),
-            max_points=int(args.pan_response_init_max_points),
-        )
+        if args.pan_response_init == "lowres_robust":
+            response_initialization = estimate_blind_pan_response(
+                lrms_hwc,
+                low_resolution_pan,
+                steps=int(args.pan_response_init_steps),
+                learning_rate=float(args.pan_response_init_lr),
+                smoothness_weight=float(
+                    args.pan_response_init_smoothness
+                ),
+                max_points=int(args.pan_response_init_max_points),
+            )
+        else:
+            # Keep the spectral response uniform, but still calibrate the
+            # observed PAN gain and bias robustly from the available LR data.
+            # ``steps=0`` performs no response optimization and also yields
+            # honest initialization residual diagnostics.
+            response_initialization = estimate_blind_pan_response(
+                lrms_hwc,
+                low_resolution_pan,
+                steps=0,
+                learning_rate=float(args.pan_response_init_lr),
+                smoothness_weight=float(
+                    args.pan_response_init_smoothness
+                ),
+                max_points=int(args.pan_response_init_max_points),
+            )
         sync_if_cuda(self.device)
         response_init_seconds = time.perf_counter() - response_start
 
@@ -650,13 +748,18 @@ class Diffusion:
         sync_if_cuda(self.device)
         model_start = time.perf_counter()
         model = VS2M(
+            args.rank,
             initial_hr_hwc,
+            args.beta,
             config.model.lr,
             device=self.device,
             vs2m_trajectory_length=trajectory_length,
+            vs2m_model=args.vs2m_model,
             vs2m_time_rank=args.vs2m_time_rank,
             vs2m_spatial_rank=args.vs2m_spatial_rank,
             vs2m_spectral_rank=args.vs2m_spectral_rank,
+            vs2m_data_loss_weight=1.0,
+            vs2m_kl_weight=args.vs2m_kl_weight,
             vs2m_spectral_smooth=args.vs2m_spectral_smooth,
             vs2m_bias_spectral_smooth_scale=(
                 args.vs2m_bias_spectral_smooth_scale
@@ -666,6 +769,15 @@ class Diffusion:
                 args.vs2m_two_state_spectral_power
             ),
             vs2m_trajectory_curvature=args.vs2m_trajectory_curvature,
+            vs2m_trajectory_spectral_proximal=(
+                args.vs2m_trajectory_spectral_proximal
+            ),
+            vs2m_trajectory_spectral_smooth_proximal=(
+                args.vs2m_trajectory_spectral_smooth_proximal
+            ),
+            vs2m_trajectory_spectral_proximal_start=(
+                args.vs2m_trajectory_spectral_proximal_start
+            ),
             vs2m_bias_init=args.vs2m_bias_init,
             vs2m_bias_value=args.vs2m_bias_value,
             vs2m_ema_weight=args.vs2m_ema_weight,
@@ -716,6 +828,7 @@ class Diffusion:
             eta_c=args.eta,
             args=args,
         )
+        metrics.update(model.get_diagnostics())
         attach_restore_resources(metrics, self.device, restore_start)
         artifacts = model.get_pansharpening_artifacts()
         response = artifacts["estimated_pan_response"].to(
@@ -724,13 +837,146 @@ class Diffusion:
         )
         pan_gain = float(artifacts["estimated_pan_gain"])
         pan_bias = float(artifacts["estimated_pan_bias"])
+        metrics["pansharpen_pan_intensity_loss_scale"] = float(
+            artifacts["pan_intensity_loss_scale"]
+        )
+        metrics["pansharpen_pan_gradient_loss_scale"] = float(
+            artifacts["pan_gradient_loss_scale"]
+        )
+
         final_device = final_hwc.to(self.device)
         final_lr = downsampler.forward_hwc(final_device)
+        raw_lr_difference = final_lr - lrms_hwc
+        metrics["pansharpen_lr_measurement_rmse"] = float(
+            torch.sqrt(torch.mean(torch.square(raw_lr_difference))).cpu().item()
+        )
+        metrics["pansharpen_lr_measurement_mae"] = float(
+            torch.mean(torch.abs(raw_lr_difference)).cpu().item()
+        )
         clean_lr_target = model.pansharpen_lr_target.detach()
+        clean_lr_difference = final_lr - clean_lr_target
+        initial_lr = downsampler.forward_hwc(initial_hr_hwc)
+        initial_clean_lr_difference = initial_lr - clean_lr_target
+        final_lr_weights = model.pansharpen_lr_weight_map.detach().to(
+            device=self.device,
+            dtype=torch.float32,
+        ).clamp_min(0.0)
+        final_lr_weight_sum = final_lr_weights.sum().clamp_min(1.0)
+        weighted_clean_lr_rmse = torch.sqrt(
+            torch.sum(
+                final_lr_weights * torch.square(clean_lr_difference)
+            )
+            / final_lr_weight_sum
+        )
+        initial_weighted_clean_lr_rmse = torch.sqrt(
+            torch.sum(
+                final_lr_weights
+                * torch.square(initial_clean_lr_difference)
+            )
+            / final_lr_weight_sum
+        )
+        metrics["pansharpen_lr_posterior_target_rmse"] = float(
+            torch.sqrt(torch.mean(torch.square(clean_lr_difference))).cpu().item()
+        )
+        metrics["pansharpen_lr_posterior_target_mae"] = float(
+            torch.mean(torch.abs(clean_lr_difference)).cpu().item()
+        )
+        metrics["pansharpen_lr_posterior_weighted_rmse"] = float(
+            weighted_clean_lr_rmse.cpu().item()
+        )
+        metrics["pansharpen_lr_initial_weighted_rmse"] = float(
+            initial_weighted_clean_lr_rmse.cpu().item()
+        )
+        metrics["pansharpen_lr_weighted_rmse_ratio_to_initial"] = float(
+            (
+                weighted_clean_lr_rmse
+                / initial_weighted_clean_lr_rmse.clamp_min(1e-12)
+            )
+            .cpu()
+            .item()
+        )
+        information_precision = model.pansharpen_lr_information_precision
+        if information_precision is not None:
+            information_precision = information_precision.detach().to(
+                device=self.device,
+                dtype=torch.float32,
+            ).clamp_min(0.0)
+            positive_information = information_precision > 0.0
+            positive_information_count = (
+                positive_information.to(dtype=torch.float32)
+                .sum()
+                .clamp_min(1.0)
+            )
+            final_standardized_error = torch.sqrt(
+                torch.sum(
+                    information_precision
+                    * torch.square(clean_lr_difference)
+                )
+                / positive_information_count
+            )
+            initial_standardized_error = torch.sqrt(
+                torch.sum(
+                    information_precision
+                    * torch.square(initial_clean_lr_difference)
+                )
+                / positive_information_count
+            )
+            metrics["pansharpen_lr_standardized_discrepancy"] = float(
+                final_standardized_error.cpu().item()
+            )
+            metrics[
+                "pansharpen_lr_initial_standardized_discrepancy"
+            ] = float(initial_standardized_error.cpu().item())
         predicted_pan = pan_gain * torch.sum(
             final_device * response.reshape(1, 1, -1),
             dim=-1,
         ) + pan_bias
+        pan_difference = predicted_pan - pan_hw
+        metrics["pansharpen_pan_rmse"] = float(
+            torch.sqrt(torch.mean(torch.square(pan_difference))).cpu().item()
+        )
+        metrics["pansharpen_pan_mae"] = float(
+            torch.mean(torch.abs(pan_difference)).cpu().item()
+        )
+        predicted_dx, predicted_dy = gradient_components(predicted_pan)
+        observed_dx, observed_dy = gradient_components(pan_hw)
+        metrics["pansharpen_pan_gradient_rmse"] = float(
+            torch.sqrt(
+                0.5
+                * (
+                    torch.mean(torch.square(predicted_dx - observed_dx))
+                    + torch.mean(torch.square(predicted_dy - observed_dy))
+                )
+            )
+            .cpu()
+            .item()
+        )
+        metrics["pansharpen_pan_normalized_rmse"] = float(
+            metrics["pansharpen_pan_rmse"]
+            / max(metrics["pansharpen_pan_intensity_loss_scale"], 1e-12)
+        )
+        metrics["pansharpen_pan_gradient_normalized_rmse"] = float(
+            metrics["pansharpen_pan_gradient_rmse"]
+            / max(metrics["pansharpen_pan_gradient_loss_scale"], 1e-12)
+        )
+        final_change = final_device - initial_hr_hwc
+        metrics["pansharpen_final_change_rms"] = float(
+            torch.sqrt(torch.mean(torch.square(final_change))).cpu().item()
+        )
+        metrics["pansharpen_final_min"] = float(final_device.min().cpu().item())
+        metrics["pansharpen_final_max"] = float(final_device.max().cpu().item())
+        metrics["pansharpen_final_mean"] = float(
+            final_device.mean().cpu().item()
+        )
+        metrics["pansharpen_final_std"] = float(final_device.std().cpu().item())
+        saturation = torch.logical_or(
+            final_device <= 1e-4,
+            final_device >= 1.0 - 1e-4,
+        )
+        metrics["pansharpen_final_saturation_fraction"] = float(
+            saturation.to(dtype=torch.float32).mean().cpu().item()
+        )
+
         output_directory = Path(image_folder)
         if not args.skip_mat_output:
             output_values = final_hwc.detach().cpu().numpy().astype(
@@ -779,6 +1025,9 @@ class Diffusion:
                 ],
                 "operator": "pansharpening",
                 "pansharpen_ratio": int(prepared.ratio),
+                "pansharpen_ratio_source": str(ratio_source),
+                "pansharpen_init": str(args.pansharpen_init),
+                "downsample_operator": str(args.downsample_operator),
                 "mtf_gnyq": float(args.mtf_gnyq),
                 "mtf_kernel_size": int(args.mtf_kernel_size),
                 "pan_response_known": False,
@@ -787,6 +1036,22 @@ class Diffusion:
                 "pansharpen_inference_loaded_mat_keys": [
                     str(key) for key in inference_keys
                 ],
+                "pan_response_init": str(args.pan_response_init),
+                "pan_response_init_loss": float(
+                    response_initialization["loss"]
+                ),
+                "pan_response_init_rmse": float(
+                    response_initialization["rmse"]
+                ),
+                "pan_response_init_mae": float(
+                    response_initialization["mae"]
+                ),
+                "pan_response_init_sample_count": int(
+                    response_initialization["sample_count"]
+                ),
+                "pan_response_init_underdetermined": bool(
+                    response_initialization["underdetermined"]
+                ),
                 "estimated_pan_response": [
                     float(value)
                     for value in response.detach().cpu().tolist()
@@ -795,7 +1060,10 @@ class Diffusion:
                 "estimated_pan_bias": float(pan_bias),
                 "seed": int(args.seed),
                 "timesteps": int(args.timesteps),
+                "timestep_grid": str(args.timestep_grid),
                 "vem_update_interval": int(args.vem_update_interval),
+                "rank": int(args.rank),
+                "vs2m_model": str(args.vs2m_model),
                 "vs2m_spatial_rank": int(args.vs2m_spatial_rank),
                 "vs2m_spectral_rank": int(args.vs2m_spectral_rank),
                 "vs2m_time_rank": int(args.vs2m_time_rank),
@@ -813,6 +1081,15 @@ class Diffusion:
                 ),
                 "vs2m_trajectory_curvature": float(
                     args.vs2m_trajectory_curvature
+                ),
+                "vs2m_trajectory_spectral_proximal": float(
+                    args.vs2m_trajectory_spectral_proximal
+                ),
+                "vs2m_trajectory_spectral_smooth_proximal": float(
+                    args.vs2m_trajectory_spectral_smooth_proximal
+                ),
+                "vs2m_trajectory_spectral_proximal_start": float(
+                    args.vs2m_trajectory_spectral_proximal_start
                 ),
                 "vs2m_bias_init": str(args.vs2m_bias_init),
                 "pansharpen_lr_weight": float(args.pansharpen_lr_weight),
@@ -840,6 +1117,11 @@ class Diffusion:
                 "pansharpen_lr_precision_quantile": float(
                     args.pansharpen_lr_precision_quantile
                 ),
+                "pansharpen_dc_weight": float(args.pansharpen_dc_weight),
+                "pansharpen_dc_start_fraction": float(
+                    args.pansharpen_dc_start_fraction
+                ),
+                "pansharpen_dc_power": float(args.pansharpen_dc_power),
                 "pan_response_init_steps": int(
                     args.pan_response_init_steps
                 ),

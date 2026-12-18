@@ -272,6 +272,8 @@ def prepare_pansharpening_observation(
     lrms_chw: np.ndarray,
     pan: np.ndarray,
     ratio: int,
+    *,
+    initialization: str = "bicubic",
 ) -> PansharpeningObservation:
     """Validate shapes and construct the HR cube used only for initialization."""
     lrms = np.asarray(lrms_chw, dtype=np.float32)
@@ -304,13 +306,21 @@ def prepare_pansharpening_observation(
             "The inherited VS2M spatial backbone requires an HR grid of at "
             f"least 64x64, got {hr_height}x{hr_width}"
         )
+    if initialization not in {"bicubic", "nearest"}:
+        raise ValueError(
+            "Pansharpening initialization must be 'bicubic' or 'nearest'"
+        )
     tensor = torch.from_numpy(np.ascontiguousarray(lrms)).unsqueeze(0)
-    initial = F.interpolate(
-        tensor,
-        size=(hr_height, hr_width),
-        mode="bicubic",
-        align_corners=True,
-    )
+    mode = str(initialization)
+    if mode == "bicubic":
+        initial = F.interpolate(
+            tensor,
+            size=(hr_height, hr_width),
+            mode="bicubic",
+            align_corners=True,
+        )
+    else:
+        initial = F.interpolate(tensor, size=(hr_height, hr_width), mode="nearest")
     # The clean-scene convention of DDS2M is [0, 1].  Clipping is applied only
     # to the initialization, never to the physical noisy LRMS observation.
     initial = initial.clamp(0.0, 1.0)
@@ -407,6 +417,7 @@ class KnownDownsamplingOperator:
         *,
         ratio: int,
         hr_shape: tuple[int, int],
+        mode: str = "mtf_bicubic",
         mtf_gnyq: float = 0.3,
         mtf_kernel_size: int = 41,
         device: torch.device | str = "cpu",
@@ -423,6 +434,11 @@ class KnownDownsamplingOperator:
                 f"HR shape {self.hr_shape} must be divisible by ratio {self.ratio}"
             )
         self.lr_shape = tuple(value // self.ratio for value in self.hr_shape)
+        if mode not in {"mtf_bicubic", "bicubic"}:
+            raise ValueError(
+                "Known downsampling mode must be 'mtf_bicubic' or 'bicubic'"
+            )
+        self.mode = str(mode)
         self.mtf_gnyq = float(mtf_gnyq)
         self.mtf_kernel_size = int(mtf_kernel_size)
         if self.mtf_kernel_size <= 0 or self.mtf_kernel_size % 2 != 1:
@@ -441,17 +457,22 @@ class KnownDownsamplingOperator:
             device=self.device,
             dtype=self.dtype,
         )
-        base_kernel = _nyquist_filter(
-            self.mtf_gnyq,
-            self.ratio,
-            self.mtf_kernel_size,
-        )
-        self.base_kernel = torch.from_numpy(base_kernel).to(
-            device=self.device,
-            dtype=self.dtype,
-        )[None, None, ...]
+        if self.mode == "mtf_bicubic":
+            base_kernel = _nyquist_filter(
+                self.mtf_gnyq,
+                self.ratio,
+                self.mtf_kernel_size,
+            )
+            self.base_kernel = torch.from_numpy(base_kernel).to(
+                device=self.device,
+                dtype=self.dtype,
+            )[None, None, ...]
+        else:
+            self.base_kernel = None
 
     def _kernel(self, channels: int, value: torch.Tensor) -> torch.Tensor:
+        if self.base_kernel is None:
+            raise RuntimeError("The bicubic-only operator has no MTF kernel")
         return self.base_kernel.to(device=value.device, dtype=value.dtype).expand(
             int(channels),
             1,
@@ -460,6 +481,8 @@ class KnownDownsamplingOperator:
         )
 
     def _mtf_filter(self, value: torch.Tensor) -> torch.Tensor:
+        if self.mode != "mtf_bicubic":
+            return value
         if value.ndim != 4:
             raise ValueError("MTF filtering expects a BCHW tensor")
         channels = int(value.shape[1])
@@ -550,6 +573,8 @@ class KnownDownsamplingOperator:
         )
 
     def _mtf_adjoint(self, filtered_gradient: torch.Tensor) -> torch.Tensor:
+        if self.mode != "mtf_bicubic":
+            return filtered_gradient
         channels = int(filtered_gradient.shape[1])
         kernel = self._kernel(channels, filtered_gradient)
         padding = int(kernel.shape[-1] // 2)
@@ -578,6 +603,12 @@ class KnownDownsamplingOperator:
         bicubic_adjoint = self._bicubic_adjoint(tensor)
         projected = self._mtf_adjoint(bicubic_adjoint)
         return projected.squeeze(0) if squeeze_batch else projected
+
+    def backproject_hwc(self, residual: torch.Tensor) -> torch.Tensor:
+        if residual.ndim != 3:
+            raise ValueError("HWC backprojection expects a three-dimensional tensor")
+        chw = residual.permute(2, 0, 1).unsqueeze(0)
+        return self.backproject_chw(chw).squeeze(0).permute(1, 2, 0)
 
     def downsample_pan(self, pan_hw: torch.Tensor) -> torch.Tensor:
         if pan_hw.ndim != 2:
@@ -680,6 +711,7 @@ def estimate_blind_pan_response(
         [logits, gain_raw, bias],
         lr=float(learning_rate),
     )
+    final_loss = 0.0
     for _ in range(max(int(steps), 0)):
         optimizer.zero_grad(set_to_none=True)
         response = torch.softmax(logits, dim=0)
@@ -707,15 +739,45 @@ def estimate_blind_pan_response(
         loss = data_loss + float(smoothness_weight) * smoothness_loss
         loss.backward()
         optimizer.step()
+        final_loss = float(loss.detach().cpu().item())
 
     with torch.no_grad():
         response = torch.softmax(logits, dim=0).detach()
         gain = F.softplus(gain_raw).clamp_min(1e-6).detach()
         offset = bias.detach()
+        prediction = gain * matrix.mv(response) + offset
+        residual = prediction - target
+        residual_center = torch.median(residual)
+        mad = torch.median(torch.abs(residual - residual_center))
+        robust_scale = (1.4826 * mad).clamp_min(1e-4)
+        standardized = (residual - residual_center) / (3.0 * robust_scale)
+        site_weight = torch.reciprocal(1.0 + torch.square(standardized))
+        final_data_loss = torch.sum(
+            site_weight * torch.square(residual)
+        ) / site_weight.sum().clamp_min(1.0)
+        if channels >= 3:
+            response_curvature = (
+                response[2:] - 2.0 * response[1:-1] + response[:-2]
+            )
+            final_smoothness_loss = torch.mean(
+                torch.square(response_curvature)
+            )
+        else:
+            final_smoothness_loss = torch.sum(response) * 0.0
+        final_loss = final_data_loss + float(smoothness_weight) * (
+            final_smoothness_loss
+        )
+        rmse = torch.sqrt(torch.mean(torch.square(residual)))
+        mae = torch.mean(torch.abs(residual))
     return {
         "response": response,
         "gain": gain,
         "bias": offset,
+        "loss": float(final_loss.cpu().item()),
+        "rmse": float(rmse.cpu().item()),
+        "mae": float(mae.cpu().item()),
+        "sample_count": int(matrix.shape[0]),
+        "underdetermined": bool(int(matrix.shape[0]) < channels),
     }
 
 
@@ -763,6 +825,89 @@ def normalized_precision_weights(
         weights = weights / scale
     weights = weights.clamp(0.0, float(maximum))
     return weights.detach()
+
+
+@torch.no_grad()
+def iterative_backprojection_update(
+    reconstruction_hwc: torch.Tensor,
+    target_lr_hwc: torch.Tensor,
+    weight_lr_hwc: torch.Tensor | None,
+    downsampler: KnownDownsamplingOperator,
+    *,
+    step_size: float,
+    eps: float = 1e-4,
+    maximum_backtracks: int = 6,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Apply one safeguarded reliability-weighted consistency update.
+
+    The correction uses the exact deterministic adjoint of the declared
+    forward operator.  Because diagonal normalization and clipping make the
+    resulting update nonlinear, a detached backtracking check accepts only a
+    step that does not increase the same weighted LRMS objective used to
+    construct the correction.  This requires no clean data or ground truth.
+    """
+    prediction_lr = downsampler.forward_hwc(reconstruction_hwc)
+    residual_lr = target_lr_hwc - prediction_lr
+    if weight_lr_hwc is None:
+        weight = torch.ones_like(residual_lr)
+    else:
+        weight = weight_lr_hwc.detach().to(
+            device=residual_lr.device,
+            dtype=residual_lr.dtype,
+        ).clamp_min(0.0)
+    weighted_residual = weight * residual_lr
+    numerator = downsampler.backproject_hwc(weighted_residual)
+    denominator = downsampler.backproject_hwc(weight).abs().clamp_min(float(eps))
+    correction = numerator / denominator
+    weight_sum = weight.sum().clamp_min(1.0)
+    loss_before = torch.sum(weight * torch.square(residual_lr)) / weight_sum
+    accepted_step = max(float(step_size), 0.0)
+    updated = reconstruction_hwc
+    loss_after = loss_before
+    backtrack_count = 0
+    for attempt in range(max(int(maximum_backtracks), 0) + 1):
+        candidate = (
+            reconstruction_hwc + accepted_step * correction
+        ).clamp(0.0, 1.0)
+        candidate_residual = (
+            target_lr_hwc - downsampler.forward_hwc(candidate)
+        )
+        candidate_loss = torch.sum(
+            weight * torch.square(candidate_residual)
+        ) / weight_sum
+        if bool((candidate_loss <= loss_before + 1e-12).item()):
+            updated = candidate
+            loss_after = candidate_loss
+            break
+        backtrack_count = int(attempt) + 1
+        accepted_step *= 0.5
+    else:
+        accepted_step = 0.0
+        updated = reconstruction_hwc
+        loss_after = loss_before
+    stats = {
+        "pansharpen_lr_residual_rmse_before": float(
+            torch.sqrt(torch.mean(torch.square(residual_lr))).cpu().item()
+        ),
+        "pansharpen_lr_residual_mae_before": float(
+            torch.mean(torch.abs(residual_lr)).cpu().item()
+        ),
+        "pansharpen_backprojection_correction_rms": float(
+            torch.sqrt(torch.mean(torch.square(correction))).cpu().item()
+        ),
+        "pansharpen_backprojection_requested_step_size": float(step_size),
+        "pansharpen_backprojection_step_size": float(accepted_step),
+        "pansharpen_backprojection_backtrack_count": float(
+            backtrack_count
+        ),
+        "pansharpen_lr_weighted_loss_before": float(
+            loss_before.cpu().item()
+        ),
+        "pansharpen_lr_weighted_loss_after": float(
+            loss_after.cpu().item()
+        ),
+    }
+    return updated.detach(), stats
 
 
 def gradient_components(image_hw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

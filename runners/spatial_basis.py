@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 from tqdm import tqdm
 
@@ -26,13 +28,18 @@ class SpatialSingularBasis:
         self.dtype = dtype
         self.hr_shape = tuple(downsampler.hr_shape)
         self.lr_shape = tuple(downsampler.lr_shape)
+        self.hr_count = int(self.hr_shape[0] * self.hr_shape[1])
         self.lr_count = int(self.lr_shape[0] * self.lr_shape[1])
+        self.precision_floor = 1e-12
         if self.channels <= 0:
             raise ValueError("The spectral channel count must be positive")
         if int(gram_chunk_size) <= 0:
             raise ValueError("The Gram construction chunk size must be positive")
         if not 0.0 < float(eigenvalue_rtol) < 1.0:
             raise ValueError("The eigenvalue relative tolerance must lie in (0, 1)")
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        setup_start = time.perf_counter()
         with torch.no_grad():
             # A chunk contains independent one-channel basis images. Neither
             # the full LR-by-HR operator nor any HR singular basis is stored.
@@ -65,6 +72,9 @@ class SpatialSingularBasis:
                     downsampler.backproject_chw(basis_lr)
                 ).reshape(end - start, self.lr_count)
                 gram[:, start:end] = applied.transpose(0, 1).double()
+            symmetry_residual = torch.linalg.vector_norm(gram - gram.T) / (
+                torch.linalg.vector_norm(gram).clamp_min(1e-30)
+            )
             gram = 0.5 * (gram + gram.T)
             eigenvalues, eigenvectors = torch.linalg.eigh(gram)
             maximum_eigenvalue = eigenvalues[-1]
@@ -82,6 +92,10 @@ class SpatialSingularBasis:
             self.rank = int(torch.count_nonzero(retained).item())
             positive_eigenvalues = eigenvalues[retained]
             vectors = eigenvectors[:, retained]
+            orthogonality_residual = torch.linalg.vector_norm(
+                vectors.T @ vectors
+                - torch.eye(self.rank, device=self.device, dtype=torch.float64)
+            ) / max(float(self.rank) ** 0.5, 1.0)
             self.gram = gram.detach()
             self.left_vectors = vectors.to(dtype=self.dtype).contiguous()
             self.singular_values = positive_eigenvalues.sqrt().to(
@@ -90,6 +104,17 @@ class SpatialSingularBasis:
             self._left_over_s = (
                 self.left_vectors / self.singular_values.unsqueeze(0)
             ).contiguous()
+            self._squared_left = self.left_vectors.square()
+            modal_probe = torch.cos(
+                0.5 * torch.arange(self.rank, device=self.device, dtype=self.dtype)
+            )
+            probe_lr = (self._left_over_s @ modal_probe).reshape(1, 1, *self.lr_shape)
+            recovered_probe = downsampler.forward_chw(
+                downsampler.backproject_chw(probe_lr)
+            ).reshape(self.lr_count) @ self._left_over_s
+            mode_reconstruction_residual = torch.linalg.vector_norm(
+                recovered_probe - modal_probe
+            ) / torch.linalg.vector_norm(modal_probe).clamp_min(1e-30)
             hr_ones = torch.ones(
                 1, 1, *self.hr_shape, device=self.device, dtype=self.dtype
             )
@@ -98,6 +123,35 @@ class SpatialSingularBasis:
             self.noise_std_over_s = None
             self.observed_mode_mask = None
             self._conditioning_enabled = False
+            self._zero_precision_count = 0
+            self._observed_mode_count = 0
+            self._refresh_count = 0
+            self._uses_reliability_precision = False
+            self._projection_stats = {}
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.setup_stats = {
+            "linear_bridge_setup_seconds": float(time.perf_counter() - setup_start),
+            "linear_bridge_spatial_rank": int(self.rank),
+            "linear_bridge_lr_spatial_dims": int(self.lr_count),
+            "linear_bridge_hr_spatial_dims": int(self.hr_count),
+            "linear_bridge_gram_chunk_size": int(gram_chunk_size),
+            "linear_bridge_eigenvalue_rtol": float(eigenvalue_rtol),
+            "linear_bridge_eigenvalue_min": float(eigenvalues[0].item()),
+            "linear_bridge_retained_eigenvalue_min": float(
+                positive_eigenvalues[0].item()
+            ),
+            "linear_bridge_eigenvalue_max": float(maximum_eigenvalue.item()),
+            "linear_bridge_gram_symmetry_relative_error": float(
+                symmetry_residual.item()
+            ),
+            "linear_bridge_left_orthogonality_relative_error": float(
+                orthogonality_residual.item()
+            ),
+            "linear_bridge_project_lift_relative_error": float(
+                mode_reconstruction_residual.item()
+            ),
+        }
 
     def _validate_bchw(self, value: torch.Tensor) -> None:
         if value.ndim != 4:
@@ -106,3 +160,4 @@ class SpatialSingularBasis:
             raise ValueError("The bridge tensor does not match its spectral/HR shape")
         if value.device != self.device or value.dtype != self.dtype:
             raise ValueError("The bridge tensor must use its configured device and dtype")
+

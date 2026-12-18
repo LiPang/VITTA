@@ -4,8 +4,11 @@ input_key: N_LRHS
 pan_key: I_PAN
 ratio_key: ratio
 gt_key: I_GT
+downsample_operator: mtf_bicubic
 mtf_gnyq: 0.3
 mtf_kernel_size: 41
+pansharpen_init: bicubic
+pan_response_init: lowres_robust
 pan_response_init_steps: 120
 pan_response_init_lr: 0.05
 pan_response_init_smoothness: 0.001
@@ -17,6 +20,9 @@ pansharpen_pan_response_smooth: 0.001
 pansharpen_pan_schedule_power: 1.0
 pansharpen_pan_response_lr_mult: 0.25
 pansharpen_pan_response_freeze_until: 0.05
+pansharpen_dc_weight: 0.0
+pansharpen_dc_start_fraction: 0.8
+pansharpen_dc_power: 2.0
 timesteps: 581
 vs2m_spatial_rank: 40
 vs2m_spectral_rank: 12
@@ -30,3 +36,4 @@ vs2m_bias_init: robust_band_median
 vs2m_ema_weight: 0.96
 vem_update_interval: 20
 output_dir: ${OUTPUT_ROOT}/pansharpening/chikusei/r4_s3407
+result_csv: ${OUTPUT_ROOT}/pansharpening/chikusei/r4_s3407/summary.csv

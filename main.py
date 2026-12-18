@@ -1,6 +1,9 @@
 import argparse
 import copy
+import csv
+import gc
 import json
+import logging
 import os
 import random
 import re
@@ -13,6 +16,19 @@ import torch
 import yaml
 
 from runners.diffusion import Diffusion
+from runners.release_surface import (
+    STRICT_CLEAN_COMPONENT_SIGMA,
+    STRICT_CLEAN_PRIOR,
+    STRICT_CLEAN_VARIANCE_PRIOR_STRENGTH,
+    STRICT_MIXTURE_PRIOR_STRENGTH,
+    STRICT_RELIABILITY_POWER_ETA,
+    STRICT_RESIDUAL_REFERENCE,
+    STRICT_SPARSE_COMPONENT_SIGMA,
+    STRICT_SPARSE_STUDENT_NU,
+    bounded_logger_name,
+)
+from utils import utils_logger
+
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = {
@@ -144,6 +160,27 @@ def parse_args_and_config(argv=None):
         help="Whether mask value 1 denotes an observed or missing band.",
     )
     parser.add_argument(
+        "--missing_bands",
+        default="",
+        help=(
+            "Optional inclusive index list/ranges, for example '4,9-12'. "
+            "When supplied it overrides --mask_key."
+        ),
+    )
+    parser.add_argument(
+        "--band_index_base",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="Index base used by --missing_bands.",
+    )
+    parser.add_argument(
+        "--bandmiss_init",
+        choices=["linear", "nearest", "zero"],
+        default="linear",
+        help="Initialization used only at missing bands before reverse diffusion.",
+    )
+    parser.add_argument(
         "--pan_key",
         default="I_PAN",
         help="Comma-separated MAT keys tried for the observed HR PAN image.",
@@ -153,8 +190,42 @@ def parse_args_and_config(argv=None):
         default="ratio",
         help="Comma-separated MAT keys tried for the known pansharpening ratio.",
     )
+    parser.add_argument(
+        "--pansharpen_ratio",
+        type=int,
+        default=0,
+        help=(
+            "Known integer HR/LR spatial ratio. Zero loads the ratio from the "
+            "MAT file."
+        ),
+    )
+    parser.add_argument(
+        "--pansharpen_init",
+        choices=["bicubic", "nearest"],
+        default="bicubic",
+        help="HR initialization formed from noisy LRMS before diffusion.",
+    )
+    parser.add_argument(
+        "--downsample_operator",
+        choices=["mtf_bicubic", "bicubic"],
+        default="mtf_bicubic",
+        help=(
+            "Known LRMS forward operator. 'mtf_bicubic' matches the supplied "
+            "dataset generator."
+        ),
+    )
     parser.add_argument("--mtf_gnyq", type=float, default=0.3)
     parser.add_argument("--mtf_kernel_size", type=int, default=41)
+    parser.add_argument(
+        "--pan_response_init",
+        choices=["lowres_robust", "uniform"],
+        default="lowres_robust",
+        help=(
+            "Blind PAN-response initialization. 'uniform' keeps equal "
+            "spectral weights but still calibrates gain and bias robustly. "
+            "No stored SRF weights are read in either mode."
+        ),
+    )
     parser.add_argument("--pan_response_init_steps", type=int, default=120)
     parser.add_argument("--pan_response_init_lr", type=float, default=0.05)
     parser.add_argument(
@@ -205,6 +276,18 @@ def parse_args_and_config(argv=None):
         default=0.95,
     )
     parser.add_argument(
+        "--pansharpen_dc_weight",
+        type=float,
+        default=0.01,
+        help="Maximum reliability-weighted iterative backprojection step.",
+    )
+    parser.add_argument(
+        "--pansharpen_dc_start_fraction",
+        type=float,
+        default=0.8,
+    )
+    parser.add_argument("--pansharpen_dc_power", type=float, default=2.0)
+    parser.add_argument(
         "--pansharpen_bridge_chunk_size",
         type=int,
         default=16,
@@ -222,10 +305,30 @@ def parse_args_and_config(argv=None):
         help="Final evaluation device (defaults to --device).",
     )
     parser.add_argument("--timesteps", type=int, default=1400)
+    parser.add_argument(
+        "--timestep_grid",
+        choices=["uniform_skip", "uniform_exact"],
+        default="uniform_exact",
+        help="Reverse timestep grid. The default is uniform_exact.",
+    )
+    parser.add_argument("--max_diffusion_steps", type=int, default=0)
     parser.add_argument("--eta", type=float, default=1.0)
+    parser.add_argument("--beta", type=float, default=0.0)
+    parser.add_argument("--rank", type=int, default=16)
+    parser.add_argument(
+        "--vs2m_model",
+        choices=["temporal_tucker", "native_vs2m"],
+        default="temporal_tucker",
+        help=(
+            "Reconstruction head. temporal_tucker is the release default. "
+            "native_vs2m is the original DDS2M matrix head, kept for the "
+            "four-row ablation."
+        ),
+    )
     parser.add_argument("--vs2m_spatial_rank", type=int, default=16)
     parser.add_argument("--vs2m_spectral_rank", type=int, default=6)
     parser.add_argument("--vs2m_time_rank", type=int, default=3)
+    parser.add_argument("--vs2m_kl_weight", type=float, default=0.0)
     parser.add_argument("--vs2m_spectral_smooth", type=float, default=0.05)
     parser.add_argument(
         "--vs2m_bias_spectral_smooth_scale",
@@ -248,10 +351,39 @@ def parse_args_and_config(argv=None):
         default=0.01,
     )
     parser.add_argument(
+        "--vs2m_trajectory_spectral_proximal",
+        type=float,
+        default=0.0,
+        help=(
+            "Continuation multiplier for the in-trajectory spectral "
+            "Dirichlet proximal map on posterior-confirmed nullspace bands; "
+            "zero disables this proximal correction."
+        ),
+    )
+    parser.add_argument(
+        "--vs2m_trajectory_spectral_smooth_proximal",
+        type=float,
+        default=0.0,
+        help=(
+            "Continuation multiplier for the exact convex proximal solve "
+            "of the spectral second-difference energy."
+        ),
+    )
+    parser.add_argument(
+        "--vs2m_trajectory_spectral_proximal_start",
+        type=float,
+        default=0.0,
+        help=(
+            "Reverse-trajectory progress at which the spectral proximal "
+            "continuation starts; one selects the final reverse step."
+        ),
+    )
+    parser.add_argument(
         "--vs2m_bias_init",
         choices=[
             "auto",
             "constant",
+            "observation_mean",
             "robust_band_median",
         ],
         default="auto",
@@ -284,6 +416,16 @@ def parse_args_and_config(argv=None):
         default=2,
     )
 
+    parser.add_argument(
+        "--vem_residual_reference",
+        choices=["diffusion_prefit", "previous_reconstruction"],
+        default=STRICT_RESIDUAL_REFERENCE,
+    )
+    parser.add_argument(
+        "--vem_reliability_power_eta",
+        type=float,
+        default=STRICT_RELIABILITY_POWER_ETA,
+    )
     parser.add_argument("--vem_inner_steps", type=int, default=2)
     parser.add_argument("--vem_sparse_local_steps", type=int, default=2)
     parser.add_argument("--vem_update_interval", type=int, default=1)
@@ -296,22 +438,32 @@ def parse_args_and_config(argv=None):
     parser.add_argument(
         "--vem_clean_prior",
         type=float,
-        default=0.94,
+        default=STRICT_CLEAN_PRIOR,
     )
     parser.add_argument(
         "--vem_mixture_prior_strength",
         type=float,
-        default=64.0,
+        default=STRICT_MIXTURE_PRIOR_STRENGTH,
     )
     parser.add_argument(
         "--vem_sparse_student_nu",
         type=float,
-        default=4.0,
+        default=STRICT_SPARSE_STUDENT_NU,
+    )
+    parser.add_argument(
+        "--vem_clean_component_sigma",
+        type=float,
+        default=STRICT_CLEAN_COMPONENT_SIGMA,
     )
     parser.add_argument(
         "--vem_outlier_component_sigma",
         type=float,
-        default=0.45,
+        default=STRICT_SPARSE_COMPONENT_SIGMA,
+    )
+    parser.add_argument(
+        "--vem_clean_variance_prior_strength",
+        type=float,
+        default=STRICT_CLEAN_VARIANCE_PRIOR_STRENGTH,
     )
     parser.add_argument("--vem_sigma_a0", type=float, default=2.0)
     parser.add_argument("--vem_sigma_b0", type=float, default=1e-4)
@@ -322,26 +474,66 @@ def parse_args_and_config(argv=None):
     parser.add_argument("--vem_init_spatial_window", type=int, default=5)
     parser.add_argument("--vem_init_spectral_window", type=int, default=7)
     parser.add_argument("--vem_init_spectral_mix", type=float, default=0.3)
+    parser.add_argument("--vem_bridge_reference_sigma", type=float, default=0.0)
+    parser.add_argument(
+        "--vem_bridge_hard_sparse_threshold",
+        type=float,
+        default=0.0,
+    )
     parser.add_argument(
         "--physical_loss_weight",
         type=float,
         default=1.0,
+        help=(
+            "Pansharpening-only coefficient for the LRMS/PAN physical "
+            "likelihood and adjoint backprojection. Denoising and band "
+            "missing always retain their DDS2M observation bridge."
+        ),
     )
 
-    parser.add_argument("--show_progress", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--show_progress", action="store_true", default=True)
     parser.add_argument(
         "--skip_mat_output",
         action="store_true",
         default=False,
     )
     parser.add_argument(
+        "--save_mat_output",
+        dest="skip_mat_output",
+        action="store_false",
+    )
+    parser.add_argument(
         "--output_root",
         default=str(BASE_DIR / "results" / "single_trajectory"),
     )
     parser.add_argument("--output_dir", default="")
+    parser.add_argument("--result_csv", default="")
+    removed_postproc_flags = (
+        "--vem_prefit_residual_envelope",
+        "--vem_prefit_residual_z0",
+        "--vem_prefit_residual_power",
+        "--bridge_precision_scale",
+        "--bridge_precision_quantile",
+    )
     argv_tokens = list(argv) if argv is not None else sys.argv[1:]
     argv_tokens = _config_arguments(parser, argv_tokens) + argv_tokens
+    present = [
+        flag
+        for flag in removed_postproc_flags
+        if flag in argv_tokens
+    ]
+    if present:
+        parser.error(
+            "Lambda post-processing was removed from this tree; drop "
+            + ", ".join(present)
+        )
     args = parser.parse_args(argv_tokens)
+    if args.timestep_grid is None:
+        args.timestep_grid = (
+            "uniform_exact"
+            if args.operator == "pansharpening"
+            else "uniform_skip"
+        )
     if args.vs2m_ema_weight is None:
         args.vs2m_ema_weight = (
             0.95 if args.operator == "pansharpening" else 0.98
@@ -353,18 +545,34 @@ def parse_args_and_config(argv=None):
             else "constant"
         )
 
-    if args.timesteps < 3:
-        parser.error("Temporal Tucker requires at least three timesteps")
-    if args.vs2m_spatial_rank <= 0:
+    if args.timesteps <= 0:
+        parser.error("--timesteps must be positive")
+    if args.max_diffusion_steps < 0:
+        parser.error("--max_diffusion_steps must be nonnegative")
+    if args.rank <= 0 or args.vs2m_spatial_rank <= 0:
         parser.error("VS2M ranks must be positive")
     if args.vs2m_spectral_rank <= 0:
         parser.error("--vs2m_spectral_rank must be positive")
-    if args.vs2m_time_rank < 1:
+    if args.vs2m_model == "native_vs2m":
+        args.vs2m_time_rank = 1
+    elif args.vs2m_time_rank < 1:
         parser.error("Temporal Tucker requires --vs2m_time_rank >= 1")
     if not 0.0 <= args.eta <= 1.0:
         parser.error("--eta must lie in [0, 1]")
     if not 0.0 <= args.vs2m_ema_weight < 1.0:
         parser.error("--vs2m_ema_weight must lie in [0, 1)")
+    if args.vs2m_trajectory_spectral_proximal < 0.0:
+        parser.error(
+            "--vs2m_trajectory_spectral_proximal must be nonnegative"
+        )
+    if args.vs2m_trajectory_spectral_smooth_proximal < 0.0:
+        parser.error(
+            "--vs2m_trajectory_spectral_smooth_proximal must be nonnegative"
+        )
+    if not 0.0 <= args.vs2m_trajectory_spectral_proximal_start <= 1.0:
+        parser.error(
+            "--vs2m_trajectory_spectral_proximal_start must lie in [0, 1]"
+        )
     if not 0.0 <= args.vs2m_late_shift_late_start <= 1.0:
         parser.error("--vs2m_late_shift_late_start must lie in [0, 1]")
     if args.vs2m_late_shift_late_inner <= 0:
@@ -380,6 +588,15 @@ def parse_args_and_config(argv=None):
         )
     if not 0.0 < args.vem_clean_prior < 1.0:
         parser.error("--vem_clean_prior must lie in (0, 1)")
+    if not 0.0 <= args.vem_bridge_hard_sparse_threshold < 1.0:
+        parser.error(
+            "--vem_bridge_hard_sparse_threshold must lie in [0, 1)"
+        )
+    if args.pansharpen_ratio < 0 or args.pansharpen_ratio == 1:
+        parser.error(
+            "--pansharpen_ratio must be zero (load from MAT) or an integer "
+            "greater than one"
+        )
     if not 0.0 < args.mtf_gnyq < 1.0:
         parser.error("--mtf_gnyq must lie strictly in (0, 1)")
     if args.mtf_kernel_size <= 0 or args.mtf_kernel_size % 2 != 1:
@@ -401,6 +618,8 @@ def parse_args_and_config(argv=None):
         parser.error(
             "--pansharpen_lr_precision_quantile must lie in (0, 1]"
         )
+    if not 0.0 <= args.pansharpen_dc_start_fraction <= 1.0:
+        parser.error("--pansharpen_dc_start_fraction must lie in [0, 1]")
 
     positive_values = (
         (args.vem_sparse_student_nu - 1.0, "--vem_sparse_student_nu - 1"),
@@ -418,10 +637,13 @@ def parse_args_and_config(argv=None):
             args.pansharpen_pan_schedule_power,
             "--pansharpen_pan_schedule_power",
         ),
+        (args.pansharpen_dc_power, "--pansharpen_dc_power"),
     )
     for value, option in positive_values:
         _positive(parser, value, option)
     nonnegative_values = (
+        (args.beta, "--beta"),
+        (args.vs2m_kl_weight, "--vs2m_kl_weight"),
         (args.vs2m_spectral_smooth, "--vs2m_spectral_smooth"),
         (
             args.vs2m_bias_spectral_smooth_scale,
@@ -431,6 +653,18 @@ def parse_args_and_config(argv=None):
         (
             args.vs2m_trajectory_curvature,
             "--vs2m_trajectory_curvature",
+        ),
+        (
+            args.vem_reliability_power_eta,
+            "--vem_reliability_power_eta",
+        ),
+        (
+            args.vem_clean_variance_prior_strength,
+            "--vem_clean_variance_prior_strength",
+        ),
+        (
+            args.vem_bridge_reference_sigma,
+            "--vem_bridge_reference_sigma",
         ),
         (args.physical_loss_weight, "--physical_loss_weight"),
         (
@@ -454,6 +688,7 @@ def parse_args_and_config(argv=None):
             args.pansharpen_pan_response_lr_mult,
             "--pansharpen_pan_response_lr_mult",
         ),
+        (args.pansharpen_dc_weight, "--pansharpen_dc_weight"),
     )
     for value, option in nonnegative_values:
         _nonnegative(parser, value, option)
@@ -499,26 +734,96 @@ def configure_reproducibility(seed):
     torch.use_deterministic_algorithms(True)
 
 
+def append_metrics_csv(csv_path, metrics):
+    fieldnames = [
+        "dataset",
+        "operator",
+        "seed",
+        "vs2m_model",
+        "timesteps",
+        "executed_diffusion_step_count",
+        "rank",
+        "vs2m_spatial_rank",
+        "vs2m_spectral_rank",
+        "vs2m_time_rank",
+        "psnr",
+        "ssim",
+        "sam",
+        "ground_truth_available",
+        "observed_band_count",
+        "missing_band_count",
+        "pansharpen_ratio",
+        "downsample_operator",
+        "pansharpen_lr_measurement_rmse",
+        "pansharpen_lr_posterior_target_rmse",
+        "pansharpen_pan_rmse",
+        "pansharpen_pan_gradient_rmse",
+        "time_diffusion_seconds",
+        "time_main_seconds",
+        "output_dir",
+    ]
+    path = Path(csv_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists() or path.stat().st_size == 0
+    if not write_header:
+        with path.open(newline="", encoding="utf-8") as handle:
+            if next(csv.reader(handle), None) != fieldnames:
+                raise ValueError(f"Incompatible CSV header. Choose a new --result_csv: {path}")
+    with path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(
+            {
+                name: metrics[name] if name in metrics else ""
+                for name in fieldnames
+            }
+        )
+
+
 def main(argv=None):
     main_start = time.perf_counter()
     args, config = parse_args_and_config(argv)
     data_stem = Path(config.data.filename).stem
+    logger_name = bounded_logger_name(
+        f"{data_stem}_{args.operator}_diffusion_seed_{args.seed}_"
+        f"{args.vs2m_model}_"
+        f"rank_{args.rank}_t_{args.timesteps}_vitta"
+    )
     if args.output_dir:
         output_directory = Path(args.output_dir)
     else:
-        output_directory = Path(args.output_root) / args.operator / data_stem
+        output_directory = Path(args.output_root) / logger_name
     output_directory.mkdir(parents=True, exist_ok=True)
 
-    print(f"VITTA output: {output_directory}")
+    log_path = output_directory / f"{logger_name}.log"
+    utils_logger.logger_info(logger_name, str(log_path))
+    logger = logging.getLogger(logger_name)
+    logger.info("VITTA output: %s", output_directory)
+
     runner = Diffusion(args, config, device=config.device)
-    metrics = runner.sample(output_directory)
+    metrics = runner.sample(logger, str(output_directory))
+    if config.device.type == "cuda" and "peak_gpu_memory_allocated_bytes" not in metrics:
+        torch.cuda.synchronize(config.device)
+        metrics["peak_gpu_memory_allocated_bytes"] = int(
+            torch.cuda.max_memory_allocated(config.device)
+        )
+        metrics["peak_gpu_memory_reserved_bytes"] = int(
+            torch.cuda.max_memory_reserved(config.device)
+        )
     metrics["time_main_seconds"] = float(
         time.perf_counter() - main_start
     )
+    metrics["show_progress"] = bool(args.show_progress)
 
     metrics_path = output_directory / "metrics.json"
     with metrics_path.open("w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=2)
+    if args.result_csv:
+        append_metrics_csv(args.result_csv, metrics)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return 0
 
 

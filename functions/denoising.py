@@ -52,7 +52,6 @@ def _measurement_consistent_initial_state(
             for mask_size, sample_size in zip(
                 aligned_shape,
                 initial_noise.shape,
-                strict=True,
             )
         )
         if not broadcastable:
@@ -69,6 +68,22 @@ def _sync_if_cuda(device):
         torch.cuda.synchronize(device)
 
 
+def _should_run_diffusion_prefit(vem_update_due, vem_state, args):
+    """Select prefit only when its reference will be consumed by latent inference."""
+    if not vem_update_due:
+        return False
+    if args.vem_residual_reference != "diffusion_prefit":
+        return False
+    if vem_state is None:
+        return False
+    return True
+
+
+def _quantile_for_stats(values, q_value):
+    flat_values = values.detach().float().reshape(-1)
+    return torch.quantile(flat_values, float(q_value))
+
+
 def _vs2m_inner_budget(iteration_index, total_iterations, args):
     step_index = int(iteration_index) - 1
     total_steps = max(int(total_iterations), 1)
@@ -80,8 +95,45 @@ def _vs2m_inner_budget(iteration_index, total_iterations, args):
     return 1
 
 
-def _bridge_observation_reliability_precision(vem_result):
-    return vem_result["precision"].detach().clamp_min(0.0)
+def _final_vem_stats(vem_history):
+    if not vem_history:
+        return {}
+    final_stats = vem_history[-1][1]
+    return {name: float(value) for name, value in final_stats.items()}
+
+
+def _should_use_observation_reliability(vem_result):
+    """Use the shared endpoint-free precision in the raw-centered denoising bridge."""
+    return vem_result is not None
+
+
+def _observation_reliability_precision(vem_result):
+    """Return the frozen endpoint-free observation precision."""
+    return vem_result["precision"]
+
+
+def _bridge_observation_reliability_precision(vem_result, args):
+    """Apply the same site scale and cap used by the Tucker objective."""
+    reference_sigma = float(args.vem_bridge_reference_sigma)
+    if reference_sigma > 0.0:
+        hard_threshold = float(args.vem_bridge_hard_sparse_threshold)
+        if hard_threshold > 0.0:
+            sparse_probability = vem_result.get("sparse_probability")
+            if sparse_probability is None:
+                sparse_probability = vem_result["state"]["responsibility"][..., 1]
+            relative_reliability = (
+                sparse_probability < hard_threshold
+            ).to(dtype=sparse_probability.dtype)
+        else:
+            relative_reliability = vem_result["reliability"].clamp(
+                min=0.0,
+                max=1.0,
+            )
+        reference_precision_01 = 4.0 / (reference_sigma * reference_sigma)
+        precision = reference_precision_01 * relative_reliability
+    else:
+        precision = _observation_reliability_precision(vem_result)
+    return precision.detach().clamp_min(0.0)
 
 
 def efficient_generalized_steps(
@@ -114,6 +166,21 @@ def efficient_generalized_steps(
             device=x.device,
         )
     )
+    bridge_init_stats = {
+        "bridge_init_variance_min": float(
+            torch.min(init_variance_raw).detach().cpu().item()
+        ),
+        "bridge_init_variance_negative_count": float(
+            torch.sum(init_variance_raw < 0).detach().cpu().item()
+        ),
+        "bridge_init_variance_negative_rate": float(
+            torch.mean((init_variance_raw < 0).float())
+            .detach()
+            .cpu()
+            .item()
+        ),
+    }
+
     observation_hwc = torch.as_tensor(
         observation_hwc,
         device=x.device,
@@ -167,6 +234,16 @@ def efficient_generalized_steps(
         largest_sigmas,
         initialization_mask_chw,
     )
+    bridge_init_stats["bridge_init_observed_coordinate_count"] = float(
+        torch.count_nonzero(observation_mask_hwc).detach().cpu().item()
+    )
+    bridge_init_stats["bridge_init_nullspace_coordinate_count"] = float(
+        torch.count_nonzero(~observation_mask_hwc).detach().cpu().item()
+    )
+    bridge_init_stats["bridge_init_uses_nullspace_gaussian"] = float(
+        has_missing_observations
+    )
+
     n = x.size(0)
     seq_next = [-1] + seq_list[:-1]
 
@@ -174,22 +251,30 @@ def efficient_generalized_steps(
     x0_t = x
     vem_state = None
     vem_result = None
+    vem_history = []
+    bridge_posterior_stats = {}
+    observed_case_data_consistency_sum = 0.0
+    observed_case_noise_dominated_sum = 0.0
+    observed_case_equal_sum = 0.0
+    observed_case_observed_sum = 0.0
+    observed_case_step_count = 0
     average_hwc = initial_reconstruction_hwc.detach().clone()
 
     _sync_if_cuda(x.device)
     observation_setup_seconds = time.perf_counter() - setup_start
     diffusion_start = time.perf_counter()
+    step_budget_stop = False
     executed_diffusion_step_count = 0
     vs2m_update_call_count = 0
     vs2m_diffusion_prefit_call_count = 0
     vem_posterior_update_count = 0
     vem_posterior_first_update_iteration = 0
     vs2m_late_shift_extra_update_count = 0
-    all_pairs = list(zip(reversed(seq_list), reversed(seq_next), strict=True))
+    all_pairs = list(zip(reversed(seq_list), reversed(seq_next)))
     progress = tqdm(
         all_pairs,
         total=len(all_pairs),
-        desc="VITTA restoration",
+        desc=f"VITTA {args.vs2m_model} trajectory",
         disable=not args.show_progress,
     )
     for iteration_index, (i, j) in enumerate(progress, start=1):
@@ -209,17 +294,21 @@ def efficient_generalized_steps(
             and float(iteration_index) / float(len(seq_list)) <= float(args.vem_update_end_fraction)
         )
         vem_interval = max(int(args.vem_update_interval), 1)
-        vem_update_due = bool(
+        base_vem_update_due = bool(
             use_vem
             and (iteration_index - 1) % vem_interval == 0
         )
+        vem_update_due = base_vem_update_due
         residual_reference_hwc = average_hwc
-        if vem_update_due and vem_state is not None:
+        ran_diffusion_prefit = False
+        if _should_run_diffusion_prefit(vem_update_due, vem_state, args):
             model.set_trajectory_context(iteration_index, len(seq_list))
             residual_reference_hwc = model.diffusion_prefit_reference(
                 _hwc_from_chw_batch(xt).detach(),
                 at,
+                average_hwc,
             )
+            ran_diffusion_prefit = True
             vs2m_update_call_count += 1
             vs2m_diffusion_prefit_call_count += 1
         if vem_update_due:
@@ -234,6 +323,8 @@ def efficient_generalized_steps(
             if vem_posterior_first_update_iteration == 0:
                 vem_posterior_first_update_iteration = int(iteration_index)
             vem_state = vem_result["state"]
+        if vem_update_due:
+            vem_history.append([int(iteration_index), dict(vem_result["stats"])])
 
         model.set_trajectory_context(iteration_index, len(seq_list))
         if vem_result is None:
@@ -266,6 +357,10 @@ def efficient_generalized_steps(
                 - 1.0
             )
 
+        use_observation_reliability = (
+            _should_use_observation_reliability(vem_result)
+        )
+
         et = (xt - at.sqrt() * x0_t) / (1 - at).sqrt()
         with torch.no_grad():
             sigma_next = (1 - at_next).sqrt()[0, 0, 0, 0] / at_next.sqrt()[0, 0, 0, 0]
@@ -284,8 +379,13 @@ def efficient_generalized_steps(
                 dtype=x.dtype,
             )
             bridge_observed_residual_normalized = observed_residual
-            if vem_result is not None:
-                reliability_precision_hwc = _bridge_observation_reliability_precision(vem_result)
+            bridge_uses_reliability_precision = 0.0
+            bridge_reliability_precision_flat = None
+            if use_observation_reliability:
+                reliability_precision_hwc = _bridge_observation_reliability_precision(
+                    vem_result,
+                    args,
+                )
                 reliability_precision_flat = (
                     0.25
                     * reliability_precision_hwc.permute(2, 0, 1).reshape(-1).to(
@@ -307,10 +407,28 @@ def efficient_generalized_steps(
                     bridge_singulars.view(1, -1)
                     * observed_residual
                 )
+                bridge_uses_reliability_precision = 1.0
+                bridge_reliability_precision_flat = (
+                    reliability_precision_flat.detach()
+                )
             observed_noise_std_over_s = torch.reciprocal(
                 bridge_singulars.clamp_min(1e-12)
             )
-            next_coordinates = observed_reliability_three_case_bridge_update(
+            delta_hwc = (
+                observed_noise_std_over_s.reshape(
+                    x.shape[1],
+                    x.shape[2],
+                    x.shape[3],
+                )
+                .permute(1, 2, 0)
+                .contiguous()
+            )
+            delta_hwc = torch.where(
+                observation_mask_hwc,
+                delta_hwc,
+                torch.full_like(delta_hwc, float("inf")),
+            )
+            next_coordinates, bridge_posterior_stats = observed_reliability_three_case_bridge_update(
                 x0_coordinates,
                 sigma_next,
                 bridge_singulars,
@@ -321,18 +439,98 @@ def efficient_generalized_steps(
                 et_v=noise_coordinates,
                 observed_mask=observed_coordinate_mask,
             )
+            bridge_posterior_stats["observed_bridge_uses_reliability_precision"] = float(
+                bridge_uses_reliability_precision
+            )
+            bridge_posterior_stats["observed_bridge_uses_two_state_target"] = 0.0
+            if bridge_reliability_precision_flat is not None:
+                bridge_posterior_stats["observed_bridge_reliability_precision_mean"] = float(
+                    torch.mean(bridge_reliability_precision_flat).detach().cpu().item()
+                )
+                bridge_posterior_stats["observed_bridge_reliability_precision_min"] = float(
+                    torch.min(bridge_reliability_precision_flat).detach().cpu().item()
+                )
+                bridge_posterior_stats["observed_bridge_reliability_precision_p50"] = float(
+                    _quantile_for_stats(bridge_reliability_precision_flat, 0.5).detach().cpu().item()
+                )
+                bridge_posterior_stats["observed_bridge_reliability_precision_max"] = float(
+                    torch.max(bridge_reliability_precision_flat).detach().cpu().item()
+                )
+            observed_case_data_consistency_sum += float(bridge_posterior_stats["observed_case_data_consistency_count"])
+            observed_case_noise_dominated_sum += float(bridge_posterior_stats["observed_case_noise_dominated_count"])
+            observed_case_equal_sum += float(bridge_posterior_stats["observed_case_equal_count"])
+            observed_case_observed_sum += float(bridge_posterior_stats["observed_bridge_dims"])
+            observed_case_step_count += 1
+
             xt_next = (
                 at_next.sqrt()[0, 0, 0, 0]
                 * next_coordinates
             ).view(*x.shape)
+            step_budget_reached = (
+                int(args.max_diffusion_steps) > 0
+                and int(iteration_index) >= int(args.max_diffusion_steps)
+            )
+            if step_budget_reached:
+                step_budget_stop = True
+                progress.update(1)
+                break
+
+    if vem_result is not None:
+        final_vem_record = [
+            int(executed_diffusion_step_count),
+            dict(vem_result["stats"]),
+        ]
+        if vem_history and int(vem_history[-1][0]) == int(executed_diffusion_step_count):
+            vem_history[-1] = final_vem_record
+        else:
+            vem_history.append(final_vem_record)
+
     _sync_if_cuda(x.device)
     diffusion_seconds = time.perf_counter() - diffusion_start
-    final_hwc = _hwc_from_chw_batch(
-        ((xt_next.detach() + 1.0) / 2.0).clamp(0.0, 1.0)
-    )
+    if observed_case_step_count > 0:
+        observed_step_count_float = float(observed_case_step_count)
+        bridge_posterior_stats["observed_case_data_consistency_mean_over_steps"] = float(
+            observed_case_data_consistency_sum / observed_step_count_float
+        )
+        bridge_posterior_stats["observed_case_noise_dominated_mean_over_steps"] = float(
+            observed_case_noise_dominated_sum / observed_step_count_float
+        )
+        bridge_posterior_stats["observed_case_equal_mean_over_steps"] = float(
+            observed_case_equal_sum / observed_step_count_float
+        )
+        bridge_posterior_stats["observed_case_data_consistency_rate_mean_over_steps"] = float(
+            observed_case_data_consistency_sum / max(observed_case_observed_sum, 1e-12)
+        )
+        bridge_posterior_stats["observed_case_noise_dominated_rate_mean_over_steps"] = float(
+            observed_case_noise_dominated_sum / max(observed_case_observed_sum, 1e-12)
+        )
+        bridge_posterior_stats["observed_case_equal_rate_mean_over_steps"] = float(
+            observed_case_equal_sum / max(observed_case_observed_sum, 1e-12)
+        )
+    if step_budget_stop:
+        sampler_final_hwc = _hwc_from_chw_batch(
+            torch.clamp(
+                (x0_t.detach() + 1.0) / 2.0,
+                0.0,
+                1.0,
+            )
+        ).detach()
+        final_source = "x0_declared_endpoint"
+    else:
+        final_tensor = (
+            (xt_next.detach() + 1.0) / 2.0
+        ).clamp(0.0, 1.0)
+        sampler_final_hwc = _hwc_from_chw_batch(final_tensor).detach()
+        final_source = "xt_next"
+    final_hwc = sampler_final_hwc.detach()
     metrics = {
         "diffusion_step_count": int(len(seq_list)),
         "executed_diffusion_step_count": int(executed_diffusion_step_count),
+        "max_diffusion_steps": int(args.max_diffusion_steps),
+        "step_budget_stop": bool(step_budget_stop),
+        "final_source": final_source,
+        "executed_steps": int(executed_diffusion_step_count),
+        "requested_steps": int(args.timesteps),
         "vs2m_late_shift_late_start": float(args.vs2m_late_shift_late_start),
         "vs2m_late_shift_late_inner": int(args.vs2m_late_shift_late_inner),
         "vs2m_update_call_count": int(vs2m_update_call_count),
@@ -344,6 +542,8 @@ def efficient_generalized_steps(
             vem_posterior_first_update_iteration
         ),
         "vs2m_late_shift_extra_update_count": int(vs2m_late_shift_extra_update_count),
+        "timestep_grid": args.timestep_grid,
+        "vem_history": vem_history,
         "time_observation_setup_seconds": float(observation_setup_seconds),
         "time_diffusion_seconds": float(diffusion_seconds),
         "sampling_bridge_mode": (
@@ -357,5 +557,10 @@ def efficient_generalized_steps(
         "known_observed_coordinate_count": int(
             torch.count_nonzero(observation_mask_hwc).detach().cpu().item()
         ),
+        "vem_residual_reference": str(args.vem_residual_reference),
+        "vem_prefit_residual_envelope": "removed",
     }
+    metrics.update(bridge_init_stats)
+    metrics.update(bridge_posterior_stats)
+    metrics.update(_final_vem_stats(vem_history))
     return metrics, final_hwc.detach().cpu()
