@@ -14,9 +14,7 @@
 
 <p align="center">
   <strong>ICLR 2027</strong> &nbsp; | &nbsp;
-  <a href="https://openreview.net/forum?id=EjgiqKhfDt">OpenReview</a> ·
-  <a href="https://openreview.net/pdf?id=EjgiqKhfDt">Paper (PDF)</a> ·
-  <a href="#citation">BibTeX</a>
+  <a href="https://openreview.net/forum?id=EjgiqKhfDt">OpenReview</a>
 </p>
 
 [![VITTA framework](assets/framework.png)](assets/framework.png)
@@ -50,16 +48,3 @@ python main.py --config configs/pansharpening_chikusei.yaml
 ```
 
 Each run saves `restoration.mat` and `metrics.json` under `results/`.
-
-## Citation
-
-```bibtex
-@inproceedings{pang2027vitta,
-  title     = {Self-Supervised Variational Diffusion with Temporal {Tucker} Modeling
-               for Hyperspectral Image Restoration},
-  author    = {Pang, Li and Liu, Suyuan and Meng, Deyu and Cao, Xiangyong},
-  booktitle = {The Fifteenth International Conference on Learning Representations},
-  year      = {2027},
-  url       = {https://openreview.net/forum?id=EjgiqKhfDt}
-}
-```
