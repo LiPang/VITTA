@@ -1,4 +1,4 @@
-data_path: ${DATA_ROOT}/Chikusei/pansharpening_mixture_v4/chikusei_256.mat
+data_path: ${DATA_ROOT}/chikusei_256.mat
 operator: pansharpening
 input_key: N_LRHS
 pan_key: I_PAN

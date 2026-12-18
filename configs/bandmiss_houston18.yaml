@@ -1,4 +1,4 @@
-data_path: ${DATA_ROOT}/Houston/bandmiss_mixture_v4/houston18_128.mat
+data_path: ${DATA_ROOT}/houston18_128.mat
 operator: bandmiss
 input_key: inputs
 gt_key: gt

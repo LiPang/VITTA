@@ -3,10 +3,6 @@
 import hashlib
 
 
-VITTA_VERSION = (
-    "vitta-two-state-trajectory-tucker-spectral-proximal-bandmiss-"
-    "blind-noisy-pansharpening-v15.6-paper-dct-terminal-exact-bridge"
-)
 MAX_LOGGER_NAME_LENGTH = 180
 
 # Every dataset uses this computational surface. Dataset configuration may tune

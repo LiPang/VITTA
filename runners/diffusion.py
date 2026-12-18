@@ -24,7 +24,6 @@ from runners.pansharpening import (
     prepare_pansharpening_observation,
     scalar_ratio_from_array,
 )
-from runners.release_surface import VITTA_VERSION
 
 
 def get_beta_schedule(*, beta_start, beta_end, num_diffusion_timesteps):
@@ -602,7 +601,6 @@ class Diffusion:
                     if args.operator == "bandmiss"
                     else "raw_measurement"
                 ),
-                "vitta_version": VITTA_VERSION,
                 "output_dir": str(output_directory),
                 "time_data_load_seconds": float(data_load_seconds),
                 "time_measurement_seconds": float(measurement_seconds),
@@ -1026,7 +1024,6 @@ class Diffusion:
                     prepared.hr_width,
                 ],
                 "operator": "pansharpening",
-                "pansharpen_metrics_schema_version": 3,
                 "pansharpen_ratio": int(prepared.ratio),
                 "pansharpen_ratio_source": str(ratio_source),
                 "pansharpen_init": str(args.pansharpen_init),
@@ -1137,7 +1134,6 @@ class Diffusion:
                 "pan_response_init_max_points": int(
                     args.pan_response_init_max_points
                 ),
-                "vitta_version": VITTA_VERSION,
                 "output_dir": str(output_directory),
                 "time_data_load_seconds": float(data_load_seconds),
                 "time_measurement_seconds": float(measurement_seconds),
