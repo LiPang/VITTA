@@ -1,0 +1,9 @@
+# Validated runtime: Python 3.11, CUDA 12.1, NVIDIA RTX 4090.
+# The PyTorch CUDA wheel is resolved from the official PyTorch index.
+--extra-index-url https://download.pytorch.org/whl/cu121
+
+numpy==2.4.3
+scipy==1.17.0
+torch==2.5.1+cu121
+tqdm==4.67.3
+PyYAML==6.0.3
